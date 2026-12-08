@@ -232,40 +232,6 @@ function rewriteCommandNamespaces(artifact, rewriter) {
 }
 
 /**
- * Runtime note appended to every plugin entry point (command / SKILL.md).
- *
- * The static rewrite cannot reach engine OUTPUT: `gsd_run init onboard --raw`
- * returns `next_action.command` as a flat `/gsd-new-project`, and a model that
- * echoes it hands the user a command this install does not register. The note
- * closes that gap by telling the model to translate the flat form.
- */
-const PLUGIN_RUNTIME_NOTE = [
-  '',
-  '<runtime_note>',
-  'This GSD install is a CodeBuddy plugin. Every `/gsd-<stem>` command below is',
-  'invoked as `/gsd-codebuddy:gsd-<stem>`. Engine output (for example',
-  '`next_action.command` from a projection) may still print the flat `/gsd-<stem>`',
-  'form — translate it to the namespaced form before handing the command to the user.',
-  '</runtime_note>',
-  '',
-].join('\n');
-
-/** True for the artifacts that are entry points the model reads directly. */
-function isPluginEntryPoint(relativePath) {
-  return relativePath.startsWith('commands/') || /^skills\/[^/]+\/SKILL\.md$/.test(relativePath);
-}
-
-/** First line of the note, used as the idempotence marker (`<runtime_note>` itself is an upstream convention). */
-const PLUGIN_RUNTIME_NOTE_MARKER = 'This GSD install is a CodeBuddy plugin.';
-
-/** Append the runtime note to one entry-point artifact. */
-function appendPluginRuntimeNote(artifact) {
-  if (!isPluginEntryPoint(artifact.relativePath)) return artifact;
-  if (artifact.content.includes(PLUGIN_RUNTIME_NOTE_MARKER)) return artifact;
-  return { ...artifact, content: `${artifact.content.replace(/\s*$/, '')}\n${PLUGIN_RUNTIME_NOTE}` };
-}
-
-/**
  * Build the complete artifact list for the plugin directory itself.
  *
  * `cacheRoot` is the path CodeBuddy will run the plugin from
@@ -309,10 +275,7 @@ function buildPluginArtifacts({ coreRoot, version, cacheRoot }) {
   );
   for (const artifact of artifacts) {
     const patched = retargetShimRuntimeRoot(artifact, cacheRoot);
-    byPath.set(
-      patched.relativePath,
-      appendPluginRuntimeNote(rewriteCommandNamespaces(patched, rewriteNamespaces)),
-    );
+    byPath.set(patched.relativePath, rewriteCommandNamespaces(patched, rewriteNamespaces));
   }
   return [...byPath.values()];
 }
@@ -345,10 +308,6 @@ module.exports = Object.freeze({
   retargetShimRuntimeRoot,
   buildCommandNamespaceRewriter,
   rewriteCommandNamespaces,
-  appendPluginRuntimeNote,
-  isPluginEntryPoint,
-  PLUGIN_RUNTIME_NOTE,
-  PLUGIN_RUNTIME_NOTE_MARKER,
   SHIM_RUNTIME_ROOT_SOURCE,
   buildPluginArtifacts,
   buildMarketplaceArtifacts,

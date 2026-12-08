@@ -173,7 +173,6 @@ test('engine markdown is transformed the way the official installer does it', ()
   assert.ok(planPhase.includes(plugin.SHIM_RUNTIME_ROOT_SOURCE), 'traditional shim root untouched');
   // No plugin-mode rewrites leak into a traditional install.
   assert.doesNotMatch(byPath.get('commands/gsd-help.md'), /gsd-codebuddy:|_GSD_ENGINE_ROOT/);
-  assert.ok(!byPath.get('commands/gsd-help.md').includes(plugin.PLUGIN_RUNTIME_NOTE_MARKER));
 });
 
 test('buildHooksConfig is descriptor-gated and resolvable', () => {
@@ -243,12 +242,8 @@ test('plugin artifacts bake the cache root and keep the same hook policy', () =>
   assert.doesNotMatch(byPath.get('gsd-core/workflows/plan-phase.md'), /(?<![\w./-])\/gsd:/);
   assert.match(byPath.get('gsd-core/workflows/plan-phase.md'), /gsd-core\//, 'engine paths untouched');
 
-  // Engine OUTPUT (e.g. `next_action.command`) still prints the flat form, so
-  // every entry point carries a note telling the model to translate it.
-  const noted = artifacts.filter((a) => a.content.includes(plugin.PLUGIN_RUNTIME_NOTE_MARKER));
-  assert.equal(noted.length, 144, 'notes only on commands + skills entry points');
-  assert.ok(noted.every((a) => plugin.isPluginEntryPoint(a.relativePath)));
-  assert.match(byPath.get('commands/gsd-onboard.md'), /translate it to the namespaced form/);
+  // The content stays as GSD ships it: no extra note is appended to entry points.
+  assert.doesNotMatch(byPath.get('commands/gsd-onboard.md'), /This GSD install is a CodeBuddy plugin/);
 
   // The engine shim's last resolution branch is a `gsd_run` on PATH. A plugin's
   // bin/ is added to PATH by the host, so the plugin must ship one — otherwise
