@@ -145,11 +145,25 @@ async function resolveMode(pluginFlag) {
 
 /** Locate the CodeBuddy CLI binary; exits with a clear message when absent. */
 function resolveCodebuddyBinary() {
-  const locator = process.platform === 'win32' ? 'where' : 'which';
+  const win = process.platform === 'win32';
+  const locator = win ? 'where' : 'which';
   for (const binary of CODEBUDDY_BINARIES) {
     try {
-      execFileSync(locator, [binary], { stdio: 'ignore' });
-      return binary;
+      const out = execFileSync(locator, [binary], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      if (!win) return binary;
+      // `where` prints every PATHEXT match (one per line); return the first one
+      // cmd.exe can launch. npm's global install yields `codebuddy.cmd`, which
+      // spawn refuses without a shell since Node's CVE-2024-27980 hardening —
+      // runCodebuddy routes those through cmd.exe, but only when it can see the
+      // real extension, so a bare name would not do.
+      const hit = out
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find((line) => /\.(exe|cmd|bat|com)$/i.test(line));
+      if (hit) return hit;
     } catch {
       // try the next name
     }
@@ -514,14 +528,34 @@ function codebuddyEnv(root) {
   return { ...process.env, CODEBUDDY_CONFIG_DIR: root };
 }
 
+/**
+ * Quote one argv token for cmd.exe. With `shell: true` Node joins the tokens
+ * with spaces without any escaping, so a token containing spaces (an install
+ * root like `C:\Users\John Doe\`) would split, and a bare `"` would break the
+ * line. Inside double quotes cmd treats `""` as a literal quote.
+ */
+function quoteForCmd(token) {
+  if (token === '') return '""';
+  if (!/[\s"&()[\]{}^=;!'+,`~]/.test(token)) return token;
+  return `"${token.replace(/"/g, '""')}"`;
+}
+
 /** Run a CodeBuddy CLI subcommand, capturing output; returns { ok, output }. */
 function runCodebuddy(binary, args, root) {
+  // A `.cmd`/`.bat` shim (npm's global install on Windows) cannot be spawned
+  // directly since Node's CVE-2024-27980 hardening — route it through cmd.exe.
+  const viaShell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary);
   try {
-    const output = execFileSync(binary, args, {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: codebuddyEnv(root),
-    });
+    const output = execFileSync(
+      viaShell ? quoteForCmd(binary) : binary,
+      viaShell ? args.map(quoteForCmd) : args,
+      {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: codebuddyEnv(root),
+        shell: viaShell,
+      },
+    );
     return { ok: true, output };
   } catch (err) {
     const output = `${err.stdout || ''}${err.stderr || ''}` || String(err.message || err);
@@ -615,7 +649,11 @@ async function cmdInstallPlugin({ root }) {
   // projected content has to point there (this host does not substitute
   // ${CODEBUDDY_PLUGIN_ROOT} in skill/command/agent content).
   const cacheRoot = plugin.pluginCacheRoot(root, pkg.version);
-  const reuse = fs.existsSync(path.join(stage, 'plugins', plugin.PLUGIN_NAME, 'gsd-core', 'workflows'));
+  // Reuse only for roots under $HOME — a stage inside a repo must never seed a
+  // nonce into a committable tree (the same invariant as the traditional mode).
+  const reuse =
+    projection.shouldReuseArgsNonce(root) &&
+    fs.existsSync(path.join(stage, 'plugins', plugin.PLUGIN_NAME, 'gsd-core', 'workflows'));
   const artifacts = projection.withArgsNonce({ coreRoot, root: stage, reuse }, () =>
     plugin.buildMarketplaceArtifacts({ coreRoot, version: pkg.version, cacheRoot }));
 
@@ -933,6 +971,7 @@ module.exports = {
   resolveRootInteractive,
   resolveMode,
   resolveCodebuddyBinary,
+  quoteForCmd,
   sha256,
   atomicWrite,
   writeArtifact,

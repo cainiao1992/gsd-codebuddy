@@ -695,11 +695,9 @@ function suppressesContextWarnings(engine) {
  */
 function buildHooksConfig({ coreRoot, pathPrefix }) {
   const engine = assertEngineSupportsCodebuddy(coreRoot);
-  const hooksDir = path.join(coreRoot, 'hooks');
   const shipped = new Set(discoverHookScripts({ coreRoot }).scripts);
   const allowed = allowedHookEvents(engine);
   const dropContextMonitor = suppressesContextWarnings(engine);
-  const preTool = engine.hostIntegration.HOOK_EVENT_SURFACES[engine.descriptor.hookEvents];
   const postToolEvent = engine.descriptor.hookEvents === 'gemini' ? 'AfterTool' : 'PostToolUse';
   const preToolEvent = engine.descriptor.hookEvents === 'gemini' ? 'BeforeTool' : 'PreToolUse';
   const contextual = { SessionStart: 'SessionStart', post: postToolEvent, pre: preToolEvent };
@@ -722,9 +720,6 @@ function buildHooksConfig({ coreRoot, pathPrefix }) {
     const group = row.matcher === undefined ? { hooks: [hook] } : { matcher: row.matcher, hooks: [hook] };
     (config[event] || (config[event] = [])).push(group);
   }
-  // `preTool` is only used for the dialect assertion above.
-  void preTool;
-  void hooksDir;
   return config;
 }
 

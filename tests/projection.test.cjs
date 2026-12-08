@@ -25,6 +25,15 @@ test('computePathPrefix emits the $HOME form under home and absolute otherwise',
   assert.equal(p.computePathPrefix({ coreRoot: CORE, root: '/tmp/cb-projection-x' }), '/tmp/cb-projection-x/');
 });
 
+test('shouldReuseArgsNonce is true only for roots under $HOME', () => {
+  assert.equal(p.shouldReuseArgsNonce(path.join(HOMEDIR, '.codebuddy')), true);
+  assert.equal(p.shouldReuseArgsNonce(HOMEDIR), true);
+  // A stage/root outside home (a git repo, /tmp) must mint a fresh nonce so no
+  // per-install secret gets committed into the tree.
+  assert.equal(p.shouldReuseArgsNonce('/tmp/cb-projection-x'), false);
+  assert.equal(p.shouldReuseArgsNonce('/Volumes/Developers/development/cainiao1992/gsd-codebuddy'), false);
+});
+
 test('restoreCommandArguments restores only the args placeholder', () => {
   assert.equal(p.restoreCommandArguments('<arguments>{{GSD_ARGS}}</arguments>'), '<arguments>$ARGUMENTS</arguments>');
   assert.equal(p.restoreCommandArguments('no placeholder'), 'no placeholder');

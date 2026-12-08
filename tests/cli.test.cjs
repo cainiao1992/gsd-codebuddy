@@ -150,3 +150,22 @@ test('detectDuplicateGsdCorePlugin reads the plugin registry', () => {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('quoteForCmd wraps only tokens cmd.exe cannot take bare', () => {
+  // A bare subcommand word stays untouched.
+  assert.equal(cli.quoteForCmd('plugin'), 'plugin');
+  // Spaces (an install root under `C:\Users\John Doe\`) must not split the line.
+  assert.equal(
+    cli.quoteForCmd('C:\\Program Files\\nodejs\\codebuddy.cmd'),
+    '"C:\\Program Files\\nodejs\\codebuddy.cmd"',
+  );
+  // An embedded quote doubles up inside the wrapper, per cmd's rule.
+  assert.equal(
+    cli.quoteForCmd('C:\\Users\\John "Doe"\\stage'),
+    '"C:\\Users\\John ""Doe""\\stage"',
+  );
+  // cmd metachacters (here &) are quoted so they cannot reparse the line.
+  assert.equal(cli.quoteForCmd('a&b'), '"a&b"');
+  // The empty token still needs a placeholder to keep its argv slot.
+  assert.equal(cli.quoteForCmd(''), '""');
+});
