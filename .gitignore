@@ -1,0 +1,9 @@
+node_modules/
+*.log
+*.tgz
+.DS_Store
+tmp/
+
+# GSD engine runtime state (dispatch-isolation sentinel, etc.) — created when the
+# CLI runs inside this repo, never part of the package.
+.gsd/
