@@ -4,6 +4,8 @@
 
 `gsd-codebuddy` is an Embeddable Orchestration System (EoS) that projects [GSD](https://github.com/open-gsd/gsd-core) — the spec-driven development system — into [CodeBuddy CLI](https://www.codebuddy.ai/docs/cli/overview) (Tencent). It is built against the GSD Host-Integration Interface (ADR-1239). Running `gsd-codebuddy install` takes GSD's source commands, agents, skills, hooks and engine and projects them into the CodeBuddy config directory (`~/.codebuddy/`, or `CODEBUDDY_CONFIG_DIR`), wiring GSD's lifecycle hooks into `settings.json` along the way — so GSD's spec-driven workflows (spec authoring, planning, task decomposition, code review) are available in CodeBuddy as `/gsd-*` slash commands, `gsd-*` subagents, skills, and hooks.
 
+**Languages:** English · [简体中文](#chinese)
+
 ## Quick start (no install)
 
 Requires Node 24+ — the version `@opengsd/gsd-core` itself requires. Run directly via `npx` without a global install:
@@ -268,3 +270,89 @@ Every test gets a throwaway HOME: nothing touches the real `~/.codebuddy` or `~/
 ## License
 
 Apache-2.0
+
+---
+
+<a id="chinese"></a>
+
+## 中文说明
+
+**Languages:** [English](#gsd-for-codebuddy) · 简体中文
+
+`gsd-codebuddy` 是 [GSD](https://github.com/open-gsd/gsd-core)（一套 spec-driven development 工作流）的 **CodeBuddy EoS 适配器**。它不实现自己的规划逻辑，而是把 `@opengsd/gsd-core` 中的命令、Agent、技能、hooks 和引擎投影到 CodeBuddy，让 GSD 的流程以 `/gsd-*` 命令、`gsd-*` 子代理和 hooks 的形式可用。实现基于 GSD 的 Host-Integration Interface（ADR-1239）。
+
+### 两种安装方式
+
+| | 传统模式（文件投影） | 插件模式 |
+|---|---|---|
+| 命令 | `gsd-codebuddy install` | `gsd-codebuddy install --plugin` |
+| 文件位置 | `~/.codebuddy/{commands,agents,skills,hooks,gsd-core}` | `~/.codebuddy/plugins/cache/<marketplace>/<plugin>/<version>` |
+| 命令名 | 扁平 `/gsd-*` | 命名空间 `/gsd-codebuddy:gsd-*` |
+| 管理方式 | 本包 manifest + SHA-256 哈希保护 | CodeBuddy 插件系统 |
+| statusline / 上下文告警 | 支持 | 不支持（插件不拥有 `settings.json`） |
+
+### 快速开始
+
+需要 Node 24+（`@opengsd/gsd-core` 本身的要求）。
+
+```bash
+# 传统模式：文件写入 ~/.codebuddy
+npx -y github:cainiao1992/gsd-codebuddy install
+
+# 插件模式：构建本地 marketplace，再通过 CodeBuddy CLI 安装
+npx -y github:cainiao1992/gsd-codebuddy install --plugin
+
+# 检查 / 卸载
+npx -y github:cainiao1992/gsd-codebuddy doctor
+npx -y github:cainiao1992/gsd-codebuddy uninstall [--plugin]
+```
+
+默认目标是 `~/.codebuddy`，可用 `--root <dir>` 或 `CODEBUDDY_CONFIG_DIR` 覆盖。安装完成后在 CodeBuddy 中执行 `/reload-plugins` 或新开会话。
+
+### 安装做了什么
+
+- 投影 72 个命令、72 个 skills、65 个 agents、hooks 脚本和完整 `gsd-core` 引擎；
+- 将 GSD 的 hooks 合并进 `settings.json`，保留你已有的 hooks，不重复注册；
+- 设置 `~/.gsd/defaults.json` 的 `resolve_model_ids: "omit"` 和 `runtime: "codebuddy"`，避免 CodeBuddy 子代理解析到 Claude 的 `opus`/`sonnet` 别名，并记录 provenance，卸载时按需回滚；
+- 若 `settings.json` 中没有 `statusLine`，写入 GSD 的 statusline 并注册 `gsd-context-monitor`：CodeBuddy 会把 `context_window` 传给 statusline，上下文不足时向 Agent 注入 `CONTEXT WARNING` / `CONTEXT CRITICAL`；
+- 写入 `.gsd-codebuddy-manifest.json`，卸载时按清单和哈希精确删除。
+
+已有 `statusLine` 不会被覆盖（此时上下文告警不启用）；`--no-statusline` 可跳过 statusline 与告警。
+
+### 常用命令
+
+```bash
+gsd-codebuddy install [--plugin] [--root <dir>] [--force] [--no-statusline]
+gsd-codebuddy uninstall [--plugin] [--root <dir>]
+gsd-codebuddy doctor [--root <dir>]
+gsd-codebuddy descriptor
+```
+
+- `--force`：仅传统模式，覆盖你手动改过的投影文件；
+- `doctor`：检查 gsd-core、handshake、实际安装文件、hooks、statusline/monitor 配对、插件缓存和机器级 defaults，任一损坏以退出码 1 结束；
+- `uninstall`：删除清单内文件、GSD hooks 和本安装写入的 statusline；你原有的配置和 hooks 不受影响。
+
+### 主要限制
+
+- **CodeBuddy 上 GSD 的嵌套派发被压平**：gsd-core 的注册表仍记录 `nested: false` / `maxDepth: 1`，plan/execute 的 wave 会内联执行。需要更高并发可设置 `GSD_DISPATCH_MAX_CONCURRENCY`。
+- **插件模式命令带命名空间**：使用 `/gsd-codebuddy:gsd-plan-phase` 等形式；插件模式没有 statusline，因此没有上下文告警。
+- **Windows 不支持 statusline / 上下文告警**：CodeBuddy 在 Windows 用 cmd.exe 执行 statusLine，而 GSD 的命令是 POSIX shell。
+- **插件内容路径是烘焙的**：不要手动移动插件缓存目录，升级或重装会重新烘焙路径。
+- **gsd-core 固定为 1.24.0**：升级由 CI 的 parity 测试（与官方 `--codebuddy` 安装器逐文件对比）把关。
+
+### 开发
+
+```bash
+npm install
+npm run lint
+npm test
+```
+
+测试全部使用临时 HOME，不会写入真实的 `~/.codebuddy` 或 `~/.gsd`。`npm test` 包含与官方安装器的 parity 对比和 statusline → bridge → context-monitor 的端到端验证；`GSD_CODEBUDDY_REAL_CLI=1 npm test` 会额外跑一次真实 CodeBuddy CLI 的插件回环。
+
+### 相关链接
+
+- 仓库：https://github.com/cainiao1992/gsd-codebuddy
+- 发布：https://github.com/cainiao1992/gsd-codebuddy/releases
+- GSD 引擎：https://github.com/open-gsd/gsd-core
+- CodeBuddy CLI 文档：https://www.codebuddy.cn/docs/
