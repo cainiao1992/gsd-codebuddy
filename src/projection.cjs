@@ -43,6 +43,16 @@ const UNSUPPORTED_HOOKS = Object.freeze([
   'gsd-check-update-worker.js',
 ]);
 
+/**
+ * Hooks the engine ships as a settings *setting* rather than a hook-table row.
+ *
+ * `gsd-statusline.js` is what `settings.json → statusLine` runs; it is also the
+ * only writer of the bridge file `gsd-context-monitor.js` reads. No hook table
+ * names it, so it must be seeded explicitly or the statusline command would
+ * point at a file the projection never wrote.
+ */
+const STANDALONE_HOOKS = Object.freeze(['gsd-statusline.js']);
+
 // ── Engine module loading ───────────────────────────────────────────────────
 
 const engineCache = new Map();
@@ -249,6 +259,21 @@ const GSD_CORE_BARE_TEXT_FILES = new Set(['bin/gsd_run']);
  * `.cjs`/`.js` files are copied verbatim: the engine natively knows the
  * `codebuddy` runtime, so rewriting its code would corrupt it.
  */
+/**
+ * Point the engine's instruction-file prose at what CodeBuddy actually loads.
+ *
+ * `getProjectInstructionFile('codebuddy')` already answers `AGENTS.md` (a file
+ * CodeBuddy reads when `CODEBUDDY.md` is absent), but the new-project workflow
+ * enumerates the runtimes and omits codebuddy — a model reading that list can
+ * conclude the install is Claude-shaped. Only the enumeration is rewritten;
+ * documents that merely mention CLAUDE.md on the read side are left as the
+ * engine wrote them.
+ */
+function rewriteInstructionFileReferences(content, relativePath) {
+  if (relativePath !== 'workflows/new-project.md') return content;
+  return content.replace(/`AGENTS\.md` for codex\/opencode\/kilo\/kimi/g, '`AGENTS.md` for codex/opencode/kilo/kimi/codebuddy');
+}
+
 function transformEngineMarkdown(content, absolutePath, ctx) {
   const { conversion, fragments, catalog, argsTerminator, roster } = ctx.engine;
   let out = content;
@@ -267,6 +292,10 @@ function transformEngineMarkdown(content, absolutePath, ctx) {
   out = conversion.processAttribution(out, undefined);
   out = conversion._stampNonClaudeRuntimeDefaults(out, RUNTIME);
   out = conversion.normalizeAgentBodyForRuntime(out, RUNTIME, roster.readGsdCommandNames());
+  out = rewriteInstructionFileReferences(
+    out,
+    path.relative(path.join(ctx.coreRoot, 'gsd-core'), absolutePath).split(path.sep).join('/'),
+  );
   if (typeof ctx.transform === 'function') out = ctx.transform(out);
   return out;
 }
@@ -301,7 +330,7 @@ function buildEngineArtifacts({ coreRoot, pathPrefix, isGlobal = true, transform
         && !GSD_CORE_BARE_TEXT_FILES.has(rel)) continue;
       let content = fs.readFileSync(full, 'utf8');
       if (entry.name.endsWith('.md')) {
-        content = transformEngineMarkdown(content, full, { engine, pathPrefix, isGlobal, transform });
+        content = transformEngineMarkdown(content, full, { coreRoot, engine, pathPrefix, isGlobal, transform });
       } else {
         if (typeof transform === 'function') content = transform(content);
       }
@@ -509,6 +538,7 @@ function discoverHookScripts({ coreRoot }) {
   for (const row of [...engine.hooksSurface.SETTINGS_JSON_HOOK_ROWS, ...engine.hooksSurface.SETTINGS_JSON_EXTENDED_ROWS]) {
     if (row && typeof row.file === 'string') seeds.add(row.file);
   }
+  for (const file of STANDALONE_HOOKS) seeds.add(file);
 
   // Engine modules read hooks/lib helpers directly even though no hooks config
   // mentions them — gsd-tools.cjs requires hooks/lib/isolation-sentinel.js for
@@ -547,7 +577,10 @@ function discoverHookScripts({ coreRoot }) {
     const abs = path.join(hooksDir, file);
     if (!fs.existsSync(abs)) {
       rejected.add(file);
-      skipped.push({ file, reason: 'declared by the engine hook tables but absent from gsd-core' });
+      skipped.push({
+        file,
+        reason: `${STANDALONE_HOOKS.includes(file) ? 'declared as a standalone hook' : 'declared by the engine hook tables'} but absent from gsd-core`,
+      });
       continue;
     }
 
@@ -616,6 +649,10 @@ function transformHookScript(content, { relativePath, version, gsdHyphenNamespac
       .replace(/\/\.claude\//g, '/.codebuddy/')
       .replace(/\.claude\//g, '.codebuddy/');
     if (gsdHyphenNamespace) out = out.replace(/gsd:/gi, 'gsd-');
+    // User-facing command suggestions inside hook messages ("run /gsd:update")
+    // must name the flat command this install actually registers. Only the
+    // slash-prefixed form is rewritten; hook code itself is untouched.
+    out = out.replace(/\/gsd:/g, '/gsd-');
     return out.replace(/\{\{GSD_VERSION\}\}/g, version);
   }
   if (relativePath.endsWith('.sh')) return content.replace(/\{\{GSD_VERSION\}\}/g, version);
@@ -680,24 +717,27 @@ function suppressesContextWarnings(engine) {
  * Source of truth is the engine's frozen hook tables — the same data the official
  * `--codebuddy` installer registers — gated by:
  *   - the descriptor's event surface (`hookEvents` ∪ `extendedHookEvents`);
- *   - the descriptor's `unsupportedFeatures`: CodeBuddy declares
+ *   - the descriptor's `unsupportedFeatures`: gsd-core declares
  *     `context-warnings` unsupported because no statusline writes the metrics
- *     file `gsd-context-monitor.js` reads, so that hook is not registered on ANY
- *     event (the official installer only strips the base PostToolUse row and
- *     leaks four extended registrations — deliberate divergence, see README);
+ *     file `gsd-context-monitor.js` reads. CodeBuddy *does* support a statusline
+ *     and passes it `context_window` (docs: cli/statusline), so an install that
+ *     registers GSD's statusline passes `contextWarnings: true` and the monitor
+ *     is registered; without that writer the hook stays off;
  *   - the set of scripts the projection actually ships, so the config can never
  *     point at a file that was not written.
  *
- * @param {{ coreRoot: string, pathPrefix: string }} opts
+ * @param {{ coreRoot: string, pathPrefix: string, contextWarnings?: boolean }} opts
  *   `pathPrefix` is the install root (traditional) or `${CODEBUDDY_PLUGIN_ROOT}/`
  *   (plugin); the engine's `buildHookCommand` bakes it into the command.
+ *   `contextWarnings` is true only when this install writes the statusline
+ *   bridge the monitor reads.
  * @returns {object} e.g. { SessionStart: [...], PreToolUse: [...], ... }
  */
-function buildHooksConfig({ coreRoot, pathPrefix }) {
+function buildHooksConfig({ coreRoot, pathPrefix, contextWarnings = false }) {
   const engine = assertEngineSupportsCodebuddy(coreRoot);
   const shipped = new Set(discoverHookScripts({ coreRoot }).scripts);
   const allowed = allowedHookEvents(engine);
-  const dropContextMonitor = suppressesContextWarnings(engine);
+  const dropContextMonitor = !contextWarnings && suppressesContextWarnings(engine);
   const postToolEvent = engine.descriptor.hookEvents === 'gemini' ? 'AfterTool' : 'PostToolUse';
   const preToolEvent = engine.descriptor.hookEvents === 'gemini' ? 'BeforeTool' : 'PreToolUse';
   const contextual = { SessionStart: 'SessionStart', post: postToolEvent, pre: preToolEvent };
@@ -721,6 +761,25 @@ function buildHooksConfig({ coreRoot, pathPrefix }) {
     (config[event] || (config[event] = [])).push(group);
   }
   return config;
+}
+
+/**
+ * The `settings.json → statusLine` command for GSD's statusline, or null.
+ *
+ * The statusline is what feeds `gsd-context-monitor.js`: it renders the line and
+ * writes `<tmp>/claude-ctx-<session_id>.json` from the `context_window` block
+ * CodeBuddy passes on stdin. CodeBuddy runs a statusLine command through the
+ * system shell — cmd.exe on Windows — and the engine's runner chain is POSIX
+ * shell, so a Windows install gets null (and keeps context warnings off) rather
+ * than a command that cannot start.
+ */
+function buildStatusLineCommand({ coreRoot, root, platform = process.platform }) {
+  if (platform === 'win32') return null;
+  const engine = assertEngineSupportsCodebuddy(coreRoot);
+  return engine.hooksSurface.buildHookCommand(root.replace(/\/$/, ''), 'gsd-statusline.js', {
+    runtime: RUNTIME,
+    statusLine: true,
+  });
 }
 
 // ── Nonce handling ──────────────────────────────────────────────────────────
@@ -778,11 +837,14 @@ function isExecutableArtifact(relativePath) {
  *   coreRoot: string,
  *   root: string,
  *   mode?: 'traditional' | 'plugin',
- * }} opts
+ *   pathPrefix?: string,
+ * }} opts `pathPrefix` overrides the computed prefix; parity tests use it to
+ *   spell the root the way a throwaway HOME's installer did.
  * @returns {Array<{ relativePath: string, content: string }>}
  */
-function buildInstallArtifacts({ coreRoot, root, mode = 'traditional' }) {
-  const pathPrefix = mode === 'plugin' ? PLUGIN_PATH_PREFIX : computePathPrefix({ coreRoot, root });
+function buildInstallArtifacts({ coreRoot, root, mode = 'traditional', pathPrefix: prefixOverride }) {
+  const pathPrefix = prefixOverride
+    ?? (mode === 'plugin' ? PLUGIN_PATH_PREFIX : computePathPrefix({ coreRoot, root }));
   const ctx = { coreRoot, pathPrefix, isGlobal: true };
   const artifacts = [
     ...eachCommandSource(coreRoot, (stem, content, c) => projectCommand(stem, content, c), ctx),
@@ -831,6 +893,8 @@ module.exports = Object.freeze({
   buildHookArtifacts,
   buildHooksPackageJsonArtifact,
   buildHooksConfig,
+  buildStatusLineCommand,
+  rewriteInstructionFileReferences,
   allowedHookEvents,
   suppressesContextWarnings,
   withArgsNonce,

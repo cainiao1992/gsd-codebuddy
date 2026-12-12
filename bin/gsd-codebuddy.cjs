@@ -26,6 +26,7 @@ const { execFileSync } = require('node:child_process');
 const eos = require('../src/eos.cjs'); // initialize, resolveCoreRoot
 const projection = require('../src/projection.cjs'); // buildInstallArtifacts
 const plugin = require('../src/plugin.cjs'); // buildMarketplaceArtifacts
+const pkg = require('../package.json'); // version: the plugin cache path carries it
 
 /** The CodeBuddy CLI binary names, in probe order. */
 const CODEBUDDY_BINARIES = ['codebuddy', 'cbc'];
@@ -52,18 +53,33 @@ const SETTINGS_NAME = 'settings.json';
 /** Staging directory (inside the config root) that holds the local marketplace. */
 const PLUGIN_STAGE_NAME = 'gsd-codebuddy-plugin';
 
+/** GSD's machine-wide config, shared by every runtime and read by every project. */
+const GSD_DIR_NAME = '.gsd';
+const DEFAULTS_FILE_NAME = 'defaults.json';
+const DEFAULTS_PROVENANCE_FILE_NAME = 'defaults-provenance.json';
+/**
+ * Provenance owner for the defaults this package sets. The official gsd-core
+ * `--codebuddy` installer signs as `codebuddy`; distinct owners mean neither
+ * uninstaller reverts a default the other install still needs.
+ */
+const DEFAULTS_OWNER = 'gsd-codebuddy';
+/** Indent matching the JSON the engine and the official installer write. */
+const CONFIG_INDENT = 2;
+
 // ── Argument parsing ────────────────────────────────────────────────────────
 
 /**
- * Parse argv into { command, root, force, plugin, error }. Unknown flags are
- * ignored. A `--root` that is missing a value or would swallow the next flag is
- * refused rather than silently resolving to a directory named `--force`.
+ * Parse argv into { command, root, force, plugin, statusline, error }. Unknown
+ * flags are ignored. A `--root` that is missing a value or would swallow the
+ * next flag is refused rather than silently resolving to a directory named
+ * `--force`.
  */
 function parseArgs(argv) {
   let command = null;
   let root = null;
   let force = false;
   let isPlugin = false;
+  let statusline = true;
   let error = null;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -80,11 +96,13 @@ function parseArgs(argv) {
       force = true;
     } else if (a === '--plugin') {
       isPlugin = true;
+    } else if (a === '--no-statusline') {
+      statusline = false;
     } else if (!a.startsWith('-') && command === null) {
       command = a;
     }
   }
-  return { command, root, force, plugin: isPlugin, error: error || null };
+  return { command, root, force, plugin: isPlugin, statusline, error: error || null };
 }
 
 // ── Target resolution ───────────────────────────────────────────────────────
@@ -143,7 +161,11 @@ async function resolveMode(pluginFlag) {
   return 'traditional';
 }
 
-/** Locate the CodeBuddy CLI binary; exits with a clear message when absent. */
+/**
+ * Locate the CodeBuddy CLI, or null when it is not installed. Returning null
+ * (rather than exiting) keeps the lookup testable and lets callers decide
+ * whether the missing binary is fatal for the command they are running.
+ */
 function resolveCodebuddyBinary() {
   const win = process.platform === 'win32';
   const locator = win ? 'where' : 'which';
@@ -168,9 +190,13 @@ function resolveCodebuddyBinary() {
       // try the next name
     }
   }
+  return null;
+}
+
+/** Print the reason a plugin command cannot run, in one place. */
+function reportMissingCodebuddy() {
   console.error(`${FAIL} No CodeBuddy CLI found on PATH (tried: ${CODEBUDDY_BINARIES.join(', ')}).`);
   console.error(`    Install it first, or use the traditional mode (omit --plugin).`);
-  process.exit(1);
 }
 
 // ── Crypto + IO helpers ─────────────────────────────────────────────────────
@@ -219,7 +245,8 @@ function readManifest(root) {
   try {
     const parsed = JSON.parse(raw);
     if (!parsed || !Array.isArray(parsed.files)) return { files: [] };
-    return { files: parsed.files.filter((f) => f && typeof f.path === 'string') };
+    // Keep the meta fields written beside `files` (mode, version, settings).
+    return { ...parsed, files: parsed.files.filter((f) => f && typeof f.path === 'string') };
   } catch (err) {
     throw new Error(`${manifestPath} is not valid JSON: ${err.message}`);
   }
@@ -289,6 +316,127 @@ function posixPath(p) {
   return p.replace(/\\/g, '/');
 }
 
+// ── GSD machine-wide defaults ───────────────────────────────────────────────
+
+/**
+ * `~/.gsd/defaults.json` (or `$GSD_HOME/.gsd/defaults.json`): GSD's machine-wide
+ * config, read by every runtime and every project. The official `--codebuddy`
+ * installer sets two keys here; without the first, the engine hands CodeBuddy
+ * subagents Claude's `opus`/`sonnet` aliases, which the host cannot resolve.
+ */
+function gsdDefaultsPath(homedir = os.homedir(), env = process.env) {
+  return path.join(env.GSD_HOME || homedir, GSD_DIR_NAME, DEFAULTS_FILE_NAME);
+}
+
+/** A JSON object read from disk; unreadable, absent or non-object counts as empty. */
+function readJsonObject(file) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Set the two defaults a non-Claude runtime needs, with gsd-core's installer's
+ * rules:
+ *   - `resolve_model_ids: "omit"` — without it the engine falls through to
+ *     Claude's tier aliases. An explicit `true` opt-in is the user's and stays.
+ *   - `runtime` — only when unset, so another runtime's choice is kept.
+ * Returns the keys it set; a sidecar records them for revertRuntimeDefaults.
+ */
+function writeRuntimeDefaults({ env = process.env, homedir = os.homedir(), runtime = projection.RUNTIME } = {}) {
+  const defaultsPath = gsdDefaultsPath(homedir, env);
+  const defaults = readJsonObject(defaultsPath);
+  const setNow = {};
+  // Three-valued: false/absent → aliases; true → full IDs; "omit" → none.
+  if (defaults.resolve_model_ids !== true && defaults.resolve_model_ids !== 'omit') {
+    defaults.resolve_model_ids = 'omit';
+    setNow.resolve_model_ids = true;
+  }
+  if (defaults.runtime === undefined || defaults.runtime === null || defaults.runtime === '') {
+    defaults.runtime = runtime;
+    setNow.runtime = true;
+  }
+  if (Object.keys(setNow).length > 0) {
+    atomicWrite(defaultsPath, `${JSON.stringify(defaults, null, CONFIG_INDENT)}\n`);
+  }
+
+  const gsdDir = path.dirname(defaultsPath);
+  const provenancePath = path.join(gsdDir, DEFAULTS_PROVENANCE_FILE_NAME);
+  const provenance = readJsonObject(provenancePath);
+  provenance.version ??= 1;
+  const keys = provenance.keys && typeof provenance.keys === 'object' ? provenance.keys : {};
+  provenance.keys = keys;
+  for (const key of ['resolve_model_ids', 'runtime']) {
+    const entry = setNow[key] ? { setValue: defaults[key], runtimes: [] } : keys[key];
+    if (!entry) continue;
+    keys[key] = entry;
+    // A default this install only found is one it now relies on too.
+    if (Array.isArray(entry.runtimes) && !entry.runtimes.includes(DEFAULTS_OWNER)) entry.runtimes.push(DEFAULTS_OWNER);
+  }
+  atomicWrite(provenancePath, `${JSON.stringify(provenance, null, CONFIG_INDENT)}\n`);
+  return setNow;
+}
+
+/**
+ * Undo writeRuntimeDefaults. A key goes only when no other install still needs
+ * it and it still holds the value this one wrote — never a user's edit.
+ * @returns {string[]} the keys removed
+ */
+function revertRuntimeDefaults({ env = process.env, homedir = os.homedir() } = {}) {
+  const defaultsPath = gsdDefaultsPath(homedir, env);
+  const gsdDir = path.dirname(defaultsPath);
+  const provenancePath = path.join(gsdDir, DEFAULTS_PROVENANCE_FILE_NAME);
+  if (!fs.existsSync(provenancePath)) return [];
+  const provenance = readJsonObject(provenancePath);
+  const keys = provenance.keys && typeof provenance.keys === 'object' ? provenance.keys : {};
+  const defaults = fs.existsSync(defaultsPath) ? readJsonObject(defaultsPath) : null;
+  const reverted = [];
+  for (const [key, entry] of Object.entries(keys)) {
+    if (!entry || !Array.isArray(entry.runtimes)) {
+      delete keys[key];
+      continue;
+    }
+    entry.runtimes = entry.runtimes.filter((owner) => owner !== DEFAULTS_OWNER);
+    if (entry.runtimes.length > 0) continue;
+    if (defaults && defaults[key] === entry.setValue) {
+      delete defaults[key];
+      reverted.push(key);
+    }
+    delete keys[key];
+  }
+  if (reverted.length > 0) {
+    if (Object.keys(defaults).length === 0) fs.rmSync(defaultsPath, { force: true });
+    else atomicWrite(defaultsPath, `${JSON.stringify(defaults, null, CONFIG_INDENT)}\n`);
+  }
+  if (Object.keys(keys).length === 0) fs.rmSync(provenancePath, { force: true });
+  else atomicWrite(provenancePath, `${JSON.stringify(provenance, null, CONFIG_INDENT)}\n`);
+  try {
+    fs.rmdirSync(gsdDir); // only when no other GSD state lives there
+  } catch {
+    // Non-empty: something else owns it.
+  }
+  return reverted;
+}
+
+/** Report the defaults an install just set, the way the official installer does. */
+function reportRuntimeDefaults(setNow) {
+  for (const key of Object.keys(setNow)) {
+    console.log(`${OK} Set ${key}: ${JSON.stringify(readJsonObject(gsdDefaultsPath())[key])} in ${gsdDefaultsPath()}`);
+  }
+}
+
+/** The machine-wide defaults go back only once no gsd-codebuddy surface still reads them. */
+function revertDefaultsIfLastSurface(root) {
+  if (installedSurfaces(root).length > 0) return;
+  const reverted = revertRuntimeDefaults();
+  if (reverted.length > 0) {
+    console.log(`${OK} Reverted ${reverted.join(', ')} in ${gsdDefaultsPath()} (set by this install)`);
+  }
+}
+
 /**
  * Strip every hook entry whose command references one of GSD's installed hook
  * scripts under `root` (`<root>/hooks/gsd-*`), leaving user-authored hooks —
@@ -351,20 +499,70 @@ function mergeHooksIntoSettings(settings, gsdHooks) {
 // ── Wire hooks ──────────────────────────────────────────────────────────────
 
 /**
- * Rewrite settings.json hooks for an install: strip GSD-owned entries under
- * this root, then merge the freshly projected ones. Returns the event count.
+ * Rewrite settings.json for an install: strip GSD-owned hooks under this root,
+ * merge the freshly projected ones, and apply the statusLine decision.
+ * Returns the event count.
+ *
+ * `statusLine.action` is one of: `install`/`keep` (write `command`), `remove`
+ * (delete a GSD statusLine this package installed earlier), `foreign`/`none`
+ * (leave it alone). `contextWarnings` must match the statusLine decision: it is
+ * true only when this install writes the bridge the monitor reads.
  */
-function wireHooks(root, coreRoot, pathPrefix) {
-  const gsdHooks = projection.buildHooksConfig({ coreRoot, pathPrefix });
-  if (Object.keys(gsdHooks).length === 0) return 0;
+function wireHooks(root, coreRoot, pathPrefix, { contextWarnings = false, statusLine = null } = {}) {
+  const gsdHooks = projection.buildHooksConfig({ coreRoot, pathPrefix, contextWarnings });
   const settings = readSettings(root);
   const { settings: stripped, removed } = stripGsdHookEntries(settings, root);
   const merged = mergeHooksIntoSettings(stripped, gsdHooks);
-  atomicWrite(path.join(root, SETTINGS_NAME), JSON.stringify(merged, null, 2) + '\n');
+  if (statusLine && (statusLine.action === 'install' || statusLine.action === 'keep')) {
+    merged.statusLine = { type: 'command', command: statusLine.command };
+  } else if (statusLine && statusLine.action === 'remove') {
+    delete merged.statusLine;
+  }
+  atomicWrite(path.join(root, SETTINGS_NAME), JSON.stringify(merged, null, CONFIG_INDENT) + '\n');
   if (removed > 0) {
     console.log(`${OK} Removed ${removed} stale GSD hook entr${removed === 1 ? 'y' : 'ies'} from ${SETTINGS_NAME}`);
   }
   return Object.keys(gsdHooks).length;
+}
+
+/** True when a statusLine command runs this install's GSD statusline. */
+function isGsdStatusLine(command, root) {
+  if (typeof command !== 'string') return false;
+  return posixPath(command).includes(`${posixPath(root)}/hooks/gsd-statusline.js`);
+}
+
+/**
+ * Decide what to do with settings.json.statusLine.
+ *
+ * The statusline is opt-out (`--no-statusline`) and never clobbers a statusline
+ * the user configured: only an absent slot is filled, and a GSD statusline this
+ * package wrote earlier is refreshed. Context warnings follow it exactly —
+ * without a writer of the metrics bridge they cannot fire.
+ *
+ * @returns {{ action: 'install'|'keep'|'remove'|'foreign'|'none', command?: string, contextWarnings: boolean, reason?: string }}
+ */
+function planStatusLine({ root, coreRoot, settings, enabled, platform = process.platform }) {
+  const current = settings.statusLine;
+  const ours = current && isGsdStatusLine(current.command, root);
+  if (!enabled) {
+    return ours
+      ? { action: 'remove', contextWarnings: false }
+      : { action: current ? 'foreign' : 'none', contextWarnings: false, reason: 'disabled by --no-statusline' };
+  }
+  if (current && !ours) {
+    return { action: 'foreign', contextWarnings: false };
+  }
+  const command = projection.buildStatusLineCommand({ coreRoot, root, platform });
+  if (!command) {
+    return {
+      action: ours ? 'remove' : 'none',
+      contextWarnings: false,
+      reason: platform === 'win32'
+        ? 'CodeBuddy runs a statusLine through cmd.exe on Windows and GSD\'s statusline is a POSIX shell command'
+        : 'no node runner could be resolved for the statusline command',
+    };
+  }
+  return { action: ours ? 'keep' : 'install', command, contextWarnings: true };
 }
 
 // ── Commands ────────────────────────────────────────────────────────────────
@@ -373,7 +571,7 @@ function wireHooks(root, coreRoot, pathPrefix) {
  * install — handshake, project, hash-check, atomic-write, manifest, hooks.
  * Refuses to write anything when a tracked file was modified without --force.
  */
-async function cmdInstall({ root, force }) {
+async function cmdInstall({ root, force, statusline = true }) {
   console.log(`${C.cyan}gsd-codebuddy install${C.reset} → ${root}`);
 
   const ctx = eos.initialize();
@@ -415,6 +613,25 @@ async function cmdInstall({ root, force }) {
   }
   for (const rel of conflicts) console.log(`${WARN} Clobbering user-modified file (--force): ${rel}`);
 
+  // Read the shared settings before writing anything: an unparseable file must
+  // stop the install here, not after 900 artifacts have landed. The statusLine
+  // decision belongs to the same step — it is written into this file below.
+  const settingsPath = path.join(root, SETTINGS_NAME);
+  const settingsExisted = fs.existsSync(settingsPath);
+  let statusLine;
+  try {
+    statusLine = planStatusLine({ root, coreRoot, settings: readSettings(root), enabled: statusline });
+  } catch (err) {
+    console.error(`${FAIL} ${err.message}`);
+    console.error(`    Refusing to install with an unreadable ${SETTINGS_NAME}. Nothing was written.`);
+    return 1;
+  }
+
+  // Past the refusal point now: no user file has been touched. The shared
+  // defaults are still ours to set, and uninstall removes them again — but only
+  // when no other gsd-codebuddy surface is left.
+  reportRuntimeDefaults(writeRuntimeDefaults());
+
   // Pass 2 — write the projection.
   const entries = [];
   const produced = new Set();
@@ -449,14 +666,32 @@ async function cmdInstall({ root, force }) {
   console.log(`${OK} Bundled ${count('hooks/', true)} hook scripts + ${count('hooks/lib/')} lib helpers, ${count('scripts/')} package scripts`);
   console.log(`${OK} Bundled gsd-core engine (${count('gsd-core/')} files, runtime marker "${projection.RUNTIME_MARKER_VALUE}")`);
 
-  writeManifest(root, entries, { mode: 'traditional', version: projection.readPackageVersion({ coreRoot }) });
+  writeManifest(root, entries, {
+    mode: 'traditional',
+    version: projection.readPackageVersion({ coreRoot }),
+    settings: { path: settingsPath, created: !settingsExisted },
+    // Recorded so uninstall removes only a statusLine this install wrote.
+    statusLine: statusLine.contextWarnings ? { command: statusLine.command } : null,
+  });
   console.log(`${OK} Manifest written (${entries.length} files${removedStale ? `, ${removedStale} stale removed` : ''})`);
 
-  const eventCount = wireHooks(root, coreRoot, root);
+  const eventCount = wireHooks(root, coreRoot, root, {
+    contextWarnings: statusLine.contextWarnings,
+    statusLine,
+  });
   if (eventCount > 0) {
     console.log(`${OK} Wired ${eventCount} hook event${eventCount === 1 ? '' : 's'} into ${SETTINGS_NAME}`);
   } else {
     console.log(`${WARN} No hooks registered (engine hook tables are empty?)`);
+  }
+  if (statusLine.action === 'install' || statusLine.action === 'keep') {
+    console.log(`${OK} Statusline: GSD statusline configured (context warnings on)`);
+  } else if (statusLine.action === 'remove') {
+    console.log(`${OK} Removed the GSD statusline (--no-statusline)`);
+  } else if (statusLine.action === 'foreign') {
+    console.log(`${WARN} A statusLine is already configured — left untouched; GSD context warnings stay off.`);
+  } else if (statusLine.reason) {
+    console.log(`${WARN} Statusline not registered: ${statusLine.reason}. GSD context warnings stay off.`);
   }
 
   console.log(`${OK} Done. Restart CodeBuddy (or run /reload-plugins) to pick up the commands.`);
@@ -476,6 +711,9 @@ function cmdUninstall({ root }) {
   }
   if (!manifest || manifest.files.length === 0) {
     console.log(`${WARN} No manifest found — nothing to uninstall.`);
+    // Safe even here: the provenance sidecar gate means this only removes keys
+    // this package recorded setting, and only while no other surface needs them.
+    revertDefaultsIfLastSurface(root);
     return 0;
   }
   let removed = 0;
@@ -509,15 +747,33 @@ function cmdUninstall({ root }) {
     } catch (err) {
       console.log(`${WARN} ${err.message}`);
       console.log(`    Left ${SETTINGS_NAME} untouched — remove GSD hook entries manually.`);
+      revertDefaultsIfLastSurface(root);
       return 0;
     }
     const { settings: cleaned, removed: hookCount } = stripGsdHookEntries(settings, root);
-    if (hookCount > 0) {
-      atomicWrite(settingsPath, JSON.stringify(cleaned, null, 2) + '\n');
-      console.log(`${OK} Removed ${hookCount} GSD hook entr${hookCount === 1 ? 'y' : 'ies'} from ${SETTINGS_NAME}`);
+    // Only a statusLine this install wrote is ours to remove; a user's own is
+    // never touched, even when the manifest has no record of one.
+    let removedStatusLine = false;
+    if (manifest.statusLine && isGsdStatusLine(cleaned.statusLine && cleaned.statusLine.command, root)) {
+      delete cleaned.statusLine;
+      removedStatusLine = true;
+    }
+    if (hookCount > 0 || removedStatusLine) {
+      atomicWrite(settingsPath, JSON.stringify(cleaned, null, CONFIG_INDENT) + '\n');
+      if (hookCount > 0) {
+        console.log(`${OK} Removed ${hookCount} GSD hook entr${hookCount === 1 ? 'y' : 'ies'} from ${SETTINGS_NAME}`);
+      }
+      if (removedStatusLine) console.log(`${OK} Removed the GSD statusline from ${SETTINGS_NAME}`);
+    }
+    // A settings.json this install created goes away with it once nothing else
+    // lives in it; one that was already here always survives.
+    if (manifest.settings?.created === true && Object.keys(cleaned).length === 0) {
+      fs.rmSync(settingsPath, { force: true });
+      console.log(`${OK} Removed ${SETTINGS_NAME} (created by this install)`);
     }
   }
 
+  revertDefaultsIfLastSurface(root);
   return 0;
 }
 
@@ -623,6 +879,25 @@ function pluginId() {
   return `${plugin.PLUGIN_NAME}@${plugin.MARKETPLACE_NAME}`;
 }
 
+/** True when our plugin has an install record in this config dir. */
+function isPluginInstalled(root) {
+  try {
+    const registry = JSON.parse(fs.readFileSync(path.join(root, 'plugins', 'installed_plugins.json'), 'utf8'));
+    const records = registry && registry.plugins && registry.plugins[pluginId()];
+    return Boolean(records && records.length > 0);
+  } catch {
+    return false;
+  }
+}
+
+/** The surfaces of this package that are live in a config dir, in probe order. */
+function installedSurfaces(root) {
+  const surfaces = [];
+  if (fs.existsSync(path.join(root, MANIFEST_NAME))) surfaces.push('traditional');
+  if (isPluginInstalled(root)) surfaces.push('plugin');
+  return surfaces;
+}
+
 /** True when settings.json marks the plugin enabled. */
 function isPluginEnabled(root) {
   try {
@@ -637,12 +912,15 @@ function isPluginEnabled(root) {
 async function cmdInstallPlugin({ root }) {
   console.log(`${C.cyan}gsd-codebuddy install --plugin${C.reset} → ${root}`);
   const binary = resolveCodebuddyBinary();
+  if (!binary) {
+    reportMissingCodebuddy();
+    return 1;
+  }
 
   const ctx = eos.initialize();
   const desc = descriptorOf(ctx);
   console.log(`${OK} Handshake: protocol v${desc.protocolVersion}, profile "${desc.profile}" (core: ${ctx.coreRoot})`);
 
-  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
   const coreRoot = ctx.coreRoot;
   const stage = pluginStageDir(root);
   // The host runs the plugin from its versioned cache, not from the stage, so the
@@ -721,6 +999,9 @@ async function cmdInstallPlugin({ root }) {
     console.log(`${WARN} Plugin cache not found at ${cacheRoot} — baked content paths may not resolve.`);
     console.log(`    Check \`${binary} plugin list --json\` for the real installPath, then re-run install --plugin.`);
   }
+  // The plugin runs the engine from its baked cache; the shared defaults are
+  // the other half of a non-Claude install (see writeRuntimeDefaults).
+  reportRuntimeDefaults(writeRuntimeDefaults());
   console.log(`${OK} Plugin installed (scope: user, marketplace: ${plugin.MARKETPLACE_NAME})`);
   console.log(`${OK} Done. Run /reload-plugins in CodeBuddy (or start a new session).`);
   return 0;
@@ -730,10 +1011,19 @@ async function cmdInstallPlugin({ root }) {
 async function cmdUninstallPlugin({ root }) {
   console.log(`${C.cyan}gsd-codebuddy uninstall --plugin${C.reset} → ${root}`);
   const binary = resolveCodebuddyBinary();
+  const needsHost = isMarketplaceRegistered(root) || isPluginInstalled(root);
+  if (!binary && needsHost) {
+    // Removing the local files while the host still lists the plugin would
+    // leave a registration pointing at a deleted tree.
+    reportMissingCodebuddy();
+    console.error(`    "${plugin.MARKETPLACE_NAME}" is still registered here — remove it through the host first.`);
+    return 1;
+  }
 
-  const removedMarketplace = removeMarketplace(binary, root);
+  const removedMarketplace = binary ? removeMarketplace(binary, root) : false;
   prunePluginCache(root);
   fs.rmSync(pluginStageDir(root), { recursive: true, force: true });
+  revertDefaultsIfLastSurface(root);
 
   if (removedMarketplace) {
     console.log(`${OK} Plugin uninstalled; marketplace and staged files removed.`);
@@ -789,9 +1079,164 @@ function detectDuplicateGsdCorePlugin(root) {
   }
 }
 
-/** doctor — handshake, declared-vs-applied dispatch, projection integrity, hooks. */
-function cmdDoctor() {
-  console.log(`${C.cyan}gsd-codebuddy doctor${C.reset}`);
+/** Lines for a traditional install: missing/tracked files, hooks that cannot fire. */
+function inspectTraditional(root) {
+  const lines = [];
+  let failed = false;
+  let manifest;
+  try {
+    manifest = readManifest(root);
+  } catch (err) {
+    return { lines: [`${FAIL} ${err.message}`], failed: true };
+  }
+  const missing = [];
+  const modified = [];
+  for (const entry of manifest.files) {
+    if (!fs.existsSync(entry.path)) missing.push(path.relative(root, entry.path));
+    else if (sha256(fs.readFileSync(entry.path, 'utf8')) !== entry.sha256) {
+      modified.push(path.relative(root, entry.path));
+    }
+  }
+  for (const rel of modified) lines.push(`${WARN} Modified since the last install: ${rel} (a reinstall needs --force)`);
+  for (const rel of missing) {
+    lines.push(`${FAIL} Missing since the last install: ${rel}`);
+    failed = true;
+  }
+  const intact = manifest.files.length - missing.length;
+  lines.push(`${OK} Manifest: ${intact} file${intact === 1 ? '' : 's'} intact${
+    modified.length ? `, ${modified.length} modified` : ''}${missing.length ? `, ${missing.length} missing` : ''}`);
+
+  // GSD's entries are the ones under this root's hooks/ directory; every one
+  // has to point at a file that is still there, or it fails at fire time.
+  let settings;
+  try {
+    settings = readSettings(root);
+  } catch (err) {
+    lines.push(`${FAIL} ${err.message}`);
+    return { lines, failed: true };
+  }
+  const hooksPrefix = `${posixPath(root)}/hooks/gsd-`;
+  let registered = 0;
+  let contextMonitor = false;
+  for (const [event, groups] of Object.entries(settings.hooks || {})) {
+    for (const group of Array.isArray(groups) ? groups : []) {
+      for (const hook of Array.isArray(group && group.hooks) ? group.hooks : []) {
+        const command = typeof hook.command === 'string' ? hook.command : '';
+        if (!posixPath(command).includes(hooksPrefix)) continue;
+        registered++;
+        if (/gsd-context-monitor\.js/.test(command)) contextMonitor = true;
+        const match = /hooks\/([A-Za-z0-9._-]+\.(?:c?js|mjs|sh))/.exec(command);
+        if (!match || !fs.existsSync(path.join(root, 'hooks', match[1]))) {
+          lines.push(`${FAIL} Dangling hook: ${event} → ${match ? match[1] : command} is registered but not installed`);
+          failed = true;
+        }
+      }
+    }
+  }
+  if (registered === 0) {
+    lines.push(`${FAIL} No GSD hook is registered in ${path.join(root, SETTINGS_NAME)}`);
+    failed = true;
+  } else {
+    lines.push(`${OK} Hooks: ${registered} entr${registered === 1 ? 'y' : 'ies'} registered in ${SETTINGS_NAME}`);
+  }
+
+  // The context monitor is only as alive as the statusline that feeds it.
+  const statusLineOurs = isGsdStatusLine(settings.statusLine && settings.statusLine.command, root);
+  if (manifest.statusLine) {
+    if (!statusLineOurs) {
+      lines.push(`${FAIL} settings.json statusLine no longer runs GSD's statusline — context warnings cannot fire. Re-run install.`);
+      failed = true;
+    } else {
+      lines.push(`${OK} Statusline: GSD statusline configured`);
+    }
+  } else if (statusLineOurs) {
+    lines.push(`${WARN} A GSD statusline is configured but the manifest does not record writing it.`);
+  }
+  if (contextMonitor && !statusLineOurs) {
+    lines.push(`${FAIL} Context monitor hooks are registered but no GSD statusline writes their metrics. Re-run install.`);
+    failed = true;
+  }
+  if (settings.disableAllHooks === true) {
+    lines.push(`${WARN} settings.json sets disableAllHooks: true — none of these hooks will run.`);
+  }
+  return { lines, failed };
+}
+
+/** Lines for an installed plugin: cache present, hooks resolvable, enabled. */
+function inspectPlugin(root) {
+  const lines = [];
+  let failed = false;
+  const cacheRoot = plugin.pluginCacheRoot(root, pkg.version);
+  if (!fs.existsSync(path.join(cacheRoot, 'gsd-core', 'bin', 'gsd-tools.cjs'))) {
+    return {
+      lines: [`${FAIL} Plugin cache missing at ${cacheRoot} — every baked engine path dangles. Re-run install --plugin.`],
+      failed: true,
+    };
+  }
+  lines.push(`${OK} Plugin cache: ${cacheRoot}`);
+
+  let hooks;
+  try {
+    hooks = JSON.parse(fs.readFileSync(path.join(cacheRoot, 'hooks', 'hooks.json'), 'utf8')).hooks;
+  } catch {
+    hooks = null;
+  }
+  if (!hooks) {
+    lines.push(`${FAIL} hooks/hooks.json is missing or not valid JSON`);
+    failed = true;
+  } else {
+    const pluginRootRe = new RegExp(
+      `${projection.PLUGIN_PATH_PREFIX.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^"'\\s]+)`,
+      'g',
+    );
+    let count = 0;
+    for (const groups of Object.values(hooks)) {
+      for (const group of groups) {
+        for (const hook of group.hooks || []) {
+          count++;
+          const command = typeof hook.command === 'string' ? hook.command : '';
+          for (const match of command.matchAll(pluginRootRe)) {
+            if (!fs.existsSync(path.join(cacheRoot, match[1]))) {
+              lines.push(`${FAIL} Dangling hook: ${match[1]} is registered but not in the plugin cache`);
+              failed = true;
+            }
+          }
+        }
+      }
+    }
+    lines.push(`${OK} Hooks: ${count} entr${count === 1 ? 'y' : 'ies'} in the plugin's hooks/hooks.json`);
+  }
+
+  if (!isPluginEnabled(root)) {
+    lines.push(`${FAIL} Plugin is installed but not enabled — run: codebuddy plugin enable ${pluginId()}`);
+    failed = true;
+  } else {
+    lines.push(`${OK} Plugin enabled in ${SETTINGS_NAME}`);
+  }
+  return { lines, failed };
+}
+
+/** One line for the default that keeps Claude model ids out of CodeBuddy subagents. */
+function inspectRuntimeDefaults() {
+  const value = readJsonObject(gsdDefaultsPath()).resolve_model_ids;
+  if (value === 'omit') {
+    return { lines: [`${OK} Defaults: resolve_model_ids is "omit" in ${gsdDefaultsPath()}`], failed: false };
+  }
+  if (value === true) {
+    return {
+      lines: [`${WARN} Defaults: resolve_model_ids is true in ${gsdDefaultsPath()} — the user's choice; the engine will hand CodeBuddy Claude's opus/sonnet ids`],
+      failed: false,
+    };
+  }
+  return {
+    lines: [`${FAIL} Defaults: resolve_model_ids is not "omit" in ${gsdDefaultsPath()} — the engine hands CodeBuddy subagents Claude's opus/sonnet. Re-run install.`],
+    failed: true,
+  };
+}
+
+/** doctor — handshake, declared-vs-applied dispatch, projection and install integrity. */
+function cmdDoctor({ root }) {
+  console.log(`${C.cyan}gsd-codebuddy doctor${C.reset} → ${root}`);
   let coreRoot;
   try {
     coreRoot = eos.resolveCoreRoot();
@@ -894,14 +1339,43 @@ function cmdDoctor() {
 
   // Host-side duplicate check: the official gsd-core plugin registers the same
   // /gsd-* surface under its own namespace.
-  const defaultRoot = process.env.CODEBUDDY_CONFIG_DIR
-    ? path.resolve(process.env.CODEBUDDY_CONFIG_DIR)
-    : path.join(os.homedir(), '.codebuddy');
-  if (detectDuplicateGsdCorePlugin(defaultRoot)) {
-    console.log(`${WARN} Another plugin named "gsd-core" is installed in ${defaultRoot}.`);
+  if (detectDuplicateGsdCorePlugin(root)) {
+    console.log(`${WARN} Another plugin named "gsd-core" is installed in ${root}.`);
     console.log(`    Uninstall it before relying on gsd-codebuddy to avoid duplicate /gsd-* entries.`);
   }
 
+  // The installed state, per surface. Not installed is not a failure: the
+  // package itself is healthy, and doctor runs in CI without an install.
+  let failed = false;
+  const surfaces = installedSurfaces(root);
+  if (surfaces.length === 0) {
+    console.log(`${OK} Not installed in ${root} — package checks only. Run: gsd-codebuddy install [--plugin]`);
+  }
+  if (surfaces.includes('traditional')) {
+    console.log(`${OK} Traditional install: ${root}`);
+    const state = inspectTraditional(root);
+    for (const line of state.lines) console.log(line);
+    failed = failed || state.failed;
+  }
+  if (surfaces.includes('plugin')) {
+    console.log(`${OK} Plugin install: ${root}`);
+    const state = inspectPlugin(root);
+    for (const line of state.lines) console.log(line);
+    failed = failed || state.failed;
+  }
+  if (surfaces.length > 1) {
+    console.log(`${WARN} Both integration modes are installed: every /gsd-* command is registered twice. Uninstall one.`);
+  }
+  if (surfaces.length > 0) {
+    const state = inspectRuntimeDefaults();
+    for (const line of state.lines) console.log(line);
+    failed = failed || state.failed;
+  }
+
+  if (failed) {
+    console.log(`${FAIL} Unhealthy.`);
+    return 1;
+  }
   console.log(`${OK} Healthy.`);
   return 0;
 }
@@ -912,23 +1386,25 @@ function printUsage() {
   console.log(`gsd-codebuddy — GSD integration for CodeBuddy CLI (Tencent).
 
 Usage:
-  gsd-codebuddy install [--plugin] [--root <dir>] [--force]
+  gsd-codebuddy install [--plugin] [--root <dir>] [--force] [--no-statusline]
   gsd-codebuddy uninstall [--plugin] [--root <dir>]
   gsd-codebuddy descriptor
-  gsd-codebuddy doctor
+  gsd-codebuddy doctor [--root <dir>]
 
 Options:
   --plugin         Install as a CodeBuddy plugin through a local marketplace.
   --root <dir>     CodeBuddy config dir. Skips the interactive prompt.
   --force          Overwrite files modified since the last install (traditional only).
+  --no-statusline  Leave settings.json.statusLine alone and skip GSD context warnings.
 
 Environment:
-  CODEBUDDY_CONFIG_DIR   Overrides the config dir (default: ~/.codebuddy).`);
+  CODEBUDDY_CONFIG_DIR   Overrides the config dir (default: ~/.codebuddy).
+  GSD_HOME               Overrides where ~/.gsd/defaults.json lives.`);
 }
 
 /** Entry point: parse argv, dispatch, exit with the command's code. */
 async function main() {
-  const { command, root, force, plugin: pluginFlag, error } = parseArgs(process.argv.slice(2));
+  const { command, root, force, plugin: pluginFlag, statusline, error } = parseArgs(process.argv.slice(2));
   if (error) {
     console.error(`${FAIL} ${error}`);
     return 2;
@@ -938,7 +1414,7 @@ async function main() {
       const mode = await resolveMode(pluginFlag);
       const resolvedRoot = await resolveRootInteractive(root);
       if (mode === 'plugin') return cmdInstallPlugin({ root: resolvedRoot });
-      return cmdInstall({ root: resolvedRoot, force });
+      return cmdInstall({ root: resolvedRoot, force, statusline });
     }
     case 'uninstall': {
       const mode = await resolveMode(pluginFlag);
@@ -947,7 +1423,7 @@ async function main() {
       return cmdUninstall({ root: resolvedRoot });
     }
     case 'descriptor': return cmdDescriptor();
-    case 'doctor': return cmdDoctor();
+    case 'doctor': return cmdDoctor({ root: resolveRoot(root) });
     default:
       printUsage();
       return command === null ? 0 : 2;
@@ -979,11 +1455,19 @@ module.exports = {
   writeManifest,
   pruneEmptyDirs,
   readSettings,
+  gsdDefaultsPath,
+  readJsonObject,
+  writeRuntimeDefaults,
+  revertRuntimeDefaults,
   stripGsdHookEntries,
   mergeHooksIntoSettings,
   wireHooks,
+  isGsdStatusLine,
+  planStatusLine,
   appliedDispatch,
   detectDuplicateGsdCorePlugin,
+  isPluginInstalled,
+  installedSurfaces,
   pluginStageDir,
   main,
 };

@@ -15,15 +15,18 @@ const path = require('node:path');
 const cli = require('../bin/gsd-codebuddy.cjs');
 const eos = require('../src/eos.cjs');
 
-test('parseArgs reads command, --root, --force and --plugin', () => {
+test('parseArgs reads command, --root, --force, --plugin and --no-statusline', () => {
   assert.deepEqual(cli.parseArgs(['install', '--root', '/tmp/x', '--force']), {
-    command: 'install', root: '/tmp/x', force: true, plugin: false, error: null,
+    command: 'install', root: '/tmp/x', force: true, plugin: false, statusline: true, error: null,
   });
   assert.deepEqual(cli.parseArgs(['install', '--root=/tmp/y', '--plugin']), {
-    command: 'install', root: '/tmp/y', force: false, plugin: true, error: null,
+    command: 'install', root: '/tmp/y', force: false, plugin: true, statusline: true, error: null,
+  });
+  assert.deepEqual(cli.parseArgs(['install', '--no-statusline']), {
+    command: 'install', root: null, force: false, plugin: false, statusline: false, error: null,
   });
   assert.deepEqual(cli.parseArgs(['doctor']), {
-    command: 'doctor', root: null, force: false, plugin: false, error: null,
+    command: 'doctor', root: null, force: false, plugin: false, statusline: true, error: null,
   });
 });
 
@@ -168,4 +171,131 @@ test('quoteForCmd wraps only tokens cmd.exe cannot take bare', () => {
   assert.equal(cli.quoteForCmd('a&b'), '"a&b"');
   // The empty token still needs a placeholder to keep its argv slot.
   assert.equal(cli.quoteForCmd(''), '""');
+});
+
+test('writeRuntimeDefaults sets omit and runtime, and reverts only what it set', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'gsd-codebuddy-defaults-'));
+  const opts = { homedir: home, env: {} };
+  const defaultsPath = cli.gsdDefaultsPath(home, {});
+  try {
+    const setNow = cli.writeRuntimeDefaults(opts);
+    assert.deepEqual(setNow, { resolve_model_ids: true, runtime: true });
+    assert.deepEqual(JSON.parse(fs.readFileSync(defaultsPath, 'utf8')), {
+      resolve_model_ids: 'omit',
+      runtime: 'codebuddy',
+    });
+
+    // Idempotent: a second install sets nothing and rewrites nothing.
+    assert.deepEqual(cli.writeRuntimeDefaults(opts), {});
+    assert.deepEqual(cli.revertRuntimeDefaults(opts).sort(), ['resolve_model_ids', 'runtime']);
+    assert.equal(fs.existsSync(defaultsPath), false);
+    assert.equal(fs.existsSync(path.join(home, '.gsd', 'defaults-provenance.json')), false);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('writeRuntimeDefaults keeps an explicit true and an existing runtime choice', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'gsd-codebuddy-defaults-'));
+  const opts = { homedir: home, env: {} };
+  const defaultsPath = cli.gsdDefaultsPath(home, {});
+  const provenancePath = path.join(home, '.gsd', 'defaults-provenance.json');
+  fs.mkdirSync(path.dirname(defaultsPath), { recursive: true });
+  fs.writeFileSync(defaultsPath, JSON.stringify({ resolve_model_ids: true, runtime: 'claude' }));
+  try {
+    assert.deepEqual(cli.writeRuntimeDefaults(opts), {});
+    assert.deepEqual(JSON.parse(fs.readFileSync(defaultsPath, 'utf8')), {
+      resolve_model_ids: true,
+      runtime: 'claude',
+    });
+    // Nothing was set, so nothing is recorded and nothing is reverted later.
+    assert.deepEqual(JSON.parse(fs.readFileSync(provenancePath, 'utf8')).keys, {});
+    assert.deepEqual(cli.revertRuntimeDefaults(opts), []);
+    assert.deepEqual(JSON.parse(fs.readFileSync(defaultsPath, 'utf8')), {
+      resolve_model_ids: true,
+      runtime: 'claude',
+    });
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('revertRuntimeDefaults never removes a value the user edited, or one another owner needs', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'gsd-codebuddy-defaults-'));
+  const opts = { homedir: home, env: {} };
+  const defaultsPath = cli.gsdDefaultsPath(home, {});
+  const provenancePath = path.join(home, '.gsd', 'defaults-provenance.json');
+  try {
+    cli.writeRuntimeDefaults(opts);
+    const defaults = JSON.parse(fs.readFileSync(defaultsPath, 'utf8'));
+    defaults.resolve_model_ids = false;
+    fs.writeFileSync(defaultsPath, JSON.stringify(defaults));
+
+    // The user's edit stays; only the value we still own is reverted.
+    assert.deepEqual(cli.revertRuntimeDefaults(opts), ['runtime']);
+    assert.deepEqual(JSON.parse(fs.readFileSync(defaultsPath, 'utf8')), { resolve_model_ids: false });
+
+    // A second install, then the official installer's owner joins the record.
+    cli.writeRuntimeDefaults(opts);
+    const provenance = JSON.parse(fs.readFileSync(provenancePath, 'utf8'));
+    provenance.keys.runtime.runtimes.push('codebuddy');
+    fs.writeFileSync(provenancePath, JSON.stringify(provenance));
+    assert.deepEqual(cli.revertRuntimeDefaults(opts), ['resolve_model_ids']);
+    assert.equal(JSON.parse(fs.readFileSync(defaultsPath, 'utf8')).runtime, 'codebuddy');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('installedSurfaces sees the traditional manifest and the plugin registry', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gsd-codebuddy-surfaces-'));
+  try {
+    assert.deepEqual(cli.installedSurfaces(root), []);
+    fs.writeFileSync(path.join(root, '.gsd-codebuddy-manifest.json'), JSON.stringify({ files: [] }));
+    assert.deepEqual(cli.installedSurfaces(root), ['traditional']);
+
+    fs.mkdirSync(path.join(root, 'plugins'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'plugins', 'installed_plugins.json'), JSON.stringify({
+      version: 2,
+      plugins: { 'gsd-codebuddy@gsd-codebuddy-local': [{ scope: 'user', installPath: '/tmp/x' }] },
+    }));
+    assert.deepEqual(cli.installedSurfaces(root), ['traditional', 'plugin']);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('planStatusLine fills an empty slot, refreshes its own, and never clobbers a user statusline', () => {
+  const root = '/tmp/cb-statusline';
+  const coreRoot = eos.resolveCoreRoot();
+  const fresh = cli.planStatusLine({ root, coreRoot, settings: {}, enabled: true, platform: 'linux' });
+  assert.equal(fresh.action, 'install');
+  assert.equal(fresh.contextWarnings, true);
+  assert.ok(fresh.command.includes(`${root}/hooks/gsd-statusline.js`));
+
+  const own = cli.planStatusLine({
+    root, coreRoot, settings: { statusLine: { type: 'command', command: fresh.command } }, enabled: true, platform: 'linux',
+  });
+  assert.equal(own.action, 'keep');
+  assert.equal(own.contextWarnings, true);
+
+  const foreign = cli.planStatusLine({
+    root, coreRoot, settings: { statusLine: { type: 'command', command: '~/my-status.sh' } }, enabled: true, platform: 'linux',
+  });
+  assert.equal(foreign.action, 'foreign');
+  assert.equal(foreign.contextWarnings, false);
+  assert.equal(foreign.command, undefined, 'a user command is never rewritten');
+
+  const removed = cli.planStatusLine({
+    root, coreRoot, settings: { statusLine: { type: 'command', command: fresh.command } }, enabled: false, platform: 'linux',
+  });
+  assert.equal(removed.action, 'remove');
+
+  const windows = cli.planStatusLine({ root, coreRoot, settings: {}, enabled: true, platform: 'win32' });
+  assert.equal(windows.action, 'none');
+  assert.equal(windows.contextWarnings, false);
+  assert.match(windows.reason, /cmd\.exe/);
+
+  assert.equal(cli.isGsdStatusLine(`"C:\\cfg\\hooks\\gsd-statusline.js"`, 'C:\\cfg'), true);
+  assert.equal(cli.isGsdStatusLine('~/my-status.sh', '/tmp/cb-statusline'), false);
 });

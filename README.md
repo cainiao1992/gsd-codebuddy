@@ -6,7 +6,7 @@
 
 ## Quick start (no install)
 
-Run directly via `npx` without a global install:
+Requires Node 24+ — the version `@opengsd/gsd-core` itself requires. Run directly via `npx` without a global install:
 
 ```bash
 npx -y github:cainiao1992/gsd-codebuddy install
@@ -40,6 +40,10 @@ To remove every file this package projected (tracked via the install manifest) a
 ```bash
 gsd-codebuddy uninstall
 ```
+
+`install` also sets GSD's machine-wide defaults — `~/.gsd/defaults.json` (or `$GSD_HOME/.gsd/defaults.json`), shared by every runtime — to `resolve_model_ids: "omit"` and `runtime: "codebuddy"`, exactly as gsd-core's own installer does. Without `omit`, the engine hands CodeBuddy subagents Claude's `opus`/`sonnet` aliases, which the host cannot resolve. A sidecar records what this install set; `uninstall` reverts a key only when no other install needs it and you have not changed it. An install made by an older version of this package lacks the defaults — run `install` again; `doctor` reports it until you do.
+
+When `settings.json` has no `statusLine`, `install` points it at GSD's statusline (`hooks/gsd-statusline.js`). CodeBuddy passes the statusline a `context_window` block, and the script writes the metrics bridge `gsd-context-monitor.js` reads — so the agent is warned before the window runs out. An existing statusline is **never overwritten** (context warnings then stay off), and `--no-statusline` skips both. See § Statusline and context warnings.
 
 ## Plugin mode
 
@@ -75,6 +79,8 @@ Three facts from a live v2.189.0 session, all verified rather than assumed:
 - `${CODEBUDDY_PLUGIN_ROOT}` is **not** exported to Bash **and not substituted in skill/command/agent content** — a transcript showed zero substituted paths and the literal token, leaving the model to hunt for the engine;
 - hook configurations **are** substituted (the hook log shows the absolute cache path).
 
+The current docs say a plugin's `bin/` joins the Bash PATH and that the root variable is substituted in content ([plugins-reference](https://www.codebuddy.cn/docs/cli/plugins-reference)); the projection does not depend on either claim. Baking absolute paths is correct on both behaviours.
+
 The projection therefore:
 
 1. **bakes the cache root** (`<config>/plugins/cache/<marketplace>/<plugin>/<version>`) into every content path, the same way a traditional install bakes its config dir;
@@ -87,12 +93,12 @@ Verified end to end: the host loads the plugin (`65 agent(s), 72 command(s), 72 
 
 | Command | Description |
 |---|---|
-| `gsd-codebuddy install` | Project GSD commands + agents + skills + hooks into the CodeBuddy config directory, bundle the `gsd-core/` engine with its `codebuddy` runtime marker, wire hooks into `settings.json`, and write the install manifest. |
+| `gsd-codebuddy install [--no-statusline]` | Project GSD commands + agents + skills + hooks into the CodeBuddy config directory, bundle the `gsd-core/` engine with its `codebuddy` runtime marker, set GSD's machine-wide defaults, wire hooks and (when the slot is free) GSD's statusline into `settings.json`, and write the install manifest. |
 | `gsd-codebuddy install --plugin` | Stage a local marketplace and install the same tree as a CodeBuddy plugin (user scope). |
-| `gsd-codebuddy uninstall` | Remove every file recorded in the manifest and drop GSD hook entries from `settings.json`; leaves anything GSD didn't project untouched. |
-| `gsd-codebuddy uninstall --plugin` | Uninstall the plugin, remove its marketplace registration, cache and staged directory. |
+| `gsd-codebuddy uninstall` | Remove every file recorded in the manifest, drop GSD hook entries and the GSD statusline from `settings.json`, revert the defaults this install set, and leave anything GSD didn't project untouched. |
+| `gsd-codebuddy uninstall --plugin` | Uninstall the plugin, remove its marketplace registration, cache and staged directory, and revert the defaults. |
 | `gsd-codebuddy descriptor` | Print the EoS descriptor (the 9 host-integration axis values) as JSON. `axes.dispatch` is the structured ADR-1239 object here; the EoS Registry entry carries a human summary string in that field instead. |
-| `gsd-codebuddy doctor` | Diagnose the local install: verify gsd-core is present, run the handshake, print the declared **and** engine-applied dispatch values, report projection counts, and fail if a registered hook points at a script the projection does not ship. |
+| `gsd-codebuddy doctor [--root <dir>]` | Diagnose the package and, when installed, the tree in `<root>`: gsd-core presence, the handshake, declared **and** engine-applied dispatch values, projection integrity, every tracked file, every registered hook, the statusline/monitor pair, the plugin cache, and the machine-wide defaults. Exit 1 on any broken install. |
 
 `install` refuses to write **anything** when a tracked file was modified since the last install (hash-protected manifest). Revert the file or re-run with `--force`.
 
@@ -111,6 +117,8 @@ Verified end to end: the host loads the plugin (`65 agent(s), 72 command(s), 72 
 ├── settings.json                 # GSD hook registrations merged into your hooks
 └── .gsd-codebuddy-manifest.json  # installed paths + SHA-256
 ```
+
+One file outside the config dir is written too: `~/.gsd/defaults.json` (see § Install). A `settings.json` this install created is removed again on uninstall once nothing else lives in it; one that was already there always survives.
 
 Commands are emitted **flat** as `commands/gsd-<stem>.md`. The slash-commands reference documents that subdirectories register as colon namespaces (`commands/frontend/build.md` → `/frontend:build`), so a nested `commands/gsd/<stem>.md` would register as `/gsd:<stem>` — not the flat form GSD's prose and this integration use.
 
@@ -131,10 +139,26 @@ Hook registrations, descriptor-gated from gsd-core's own tables (see § Axis pro
 | `PostToolUse` | `Read` | `gsd-read-injection-scanner.js` | 5 s |
 | `PostToolUse` | `Bash` | `gsd-graphify-update.sh` (opt-in) | 5 s |
 | `PostToolUse` | `Write\|Edit` | `gsd-phase-boundary.sh` (opt-in) | 5 s |
+| `PostToolUse` | `Bash\|Edit\|Write\|MultiEdit\|Agent\|Task` | `gsd-context-monitor.js` (with GSD's statusline) | 10 s |
+
+The context monitor is also registered on `SubagentStop`, `Stop`, `PreCompact` and `SubagentStart` for its debounce and compaction-watermark bookkeeping; only `PostToolUse` can inject `additionalContext` on CodeBuddy. Those five rows exist only when the install owns the statusline that feeds them (§ Statusline and context warnings).
+
+User-facing command names inside the shipped hook messages are rewritten to the flat form this install registers (`/gsd-update`, `/gsd-pause-work`), not the `/gsd:` spelling the engine uses elsewhere.
 
 Each command is built by gsd-core's own `buildHookCommand`: a node runner chain resolved **at hook-fire time** (baked absolute path → `command -v node` → well-known locations) rather than at install time, which matters because the hooks guide documents that commands run under the user's `$SHELL` on macOS/Linux with Git Bash enforced on Windows. The `timeout` field comes from the same hook schema family — the guide's `settings.json` example shows only `type`/`command`, while its frontmatter example documents `timeout: 5` — and gsd-core's blocking guards use 120 s.
 
 Reinstalling strips GSD's own entries under this root before merging, so nothing double-registers, and hooks you authored — even in the same matcher group — survive both install and uninstall. `gsd-check-update*` is not shipped: GSD's npm self-update is meaningless here and would add a network call per session start.
+
+## Statusline and context warnings
+
+CodeBuddy passes a `statusLine` command a JSON payload that includes `context_window.current_usage`, `context_window_size` and `remaining_percentage` ([statusline reference](https://www.codebuddy.cn/docs/cli/statusline)). GSD already ships the two halves that consume it:
+
+1. `gsd-statusline.js` renders the line and writes `<tmp>/claude-ctx-<session_id>.json`.
+2. `gsd-context-monitor.js` reads that bridge on `PostToolUse` and returns `hookSpecificOutput.additionalContext` — a `CONTEXT WARNING` below 35% remaining, `CONTEXT CRITICAL` below 25%.
+
+`install` wires both: it writes `settings.json → statusLine` only when the slot is empty, and registers the monitor only when it wrote that statusline. An existing statusline is left untouched and the monitor stays unregistered — it would read a bridge nobody writes. `--no-statusline` opts out, and `uninstall` removes the statusline only when it still points at this install's `gsd-statusline.js`.
+
+Constraints: CodeBuddy runs a statusLine command through cmd.exe on Windows and GSD's command is POSIX shell, so the statusline (and with it context warnings) is skipped there. Plugin mode does not own `settings.json`, so it installs no statusline and no monitor.
 
 ## Axis provenance
 
@@ -188,6 +212,11 @@ The table above is the **host's documented capability**. What the engine actuall
 - https://www.codebuddy.ai/docs/cli/cli-reference — CLI commands, MCP
 - https://www.codebuddy.ai/docs/cli/sdk — SDK, runtime requirements
 - https://www.codebuddy.ai/docs/cli/memory — `CODEBUDDY.md`, `AGENTS.md` fallback
+- https://www.codebuddy.cn/docs/cli/statusline — `statusLine`, the `context_window` stdin payload, and the metrics GSD's context monitor reads
+- https://www.codebuddy.cn/docs/cli/hooks-guide and https://www.codebuddy.cn/docs/cli/hooks — the current event reference (`PreToolUse`/`PostToolUse`/`Stop`/`SubagentStop`/`PreCompact`/`SessionStart`/…)
+- https://www.codebuddy.cn/docs/cli/memory — memory file precedence (`CODEBUDDY.md` first, `AGENTS.md` fallback)
+- https://www.codebuddy.cn/docs/cli/plugins-reference — component discovery, `${CODEBUDDY_PLUGIN_ROOT}` / `${CODEBUDDY_PLUGIN_DATA}`, `bin/` on the plugin PATH
+- `codebuddy --version` (v2.191.0) — the build the statusline payload was exercised against; the live plugin transcript facts remain v2.189.0
 - `codebuddy --help` / `codebuddy plugin --help` (CLI v2.189.0) — `--worktree`, `--effort`, `--plugin-dir`, plugin subcommands
 - https://github.com/open-gsd/gsd-core/blob/next/docs/adr/1239-gsd-embeddable-orchestration-engine.md — the host-integration contract (axes, sub-field negotiate/fail-closed rules, amendments #2481 / #2584 / #3672)
 - https://github.com/open-gsd/gsd-core/blob/next/docs/registries/README.md — EoS entry schema
@@ -198,7 +227,8 @@ The table above is the **host's documented capability**. What the engine actuall
 - **`dispatch.isolation` is declared but not applied** — the engine resolves isolation from its own registry, whose `codebuddy` entry still records `undocumented`, so `query dispatch-isolation` answers `none` and waves run sequentially. The install writes the `codebuddy` runtime marker so that lookup fails closed instead of falling through to `claude`/`harness-worktree` with a dispatch flag CodeBuddy's Agent tool does not take. Closing the gap needs an upstream entry carrying CodeBuddy's `--worktree` flag.
 - **`maxConcurrency` is declared at 20 but applied at 1** — the registry carries the `undocumented` sentinel, which fail-closes to `1`. Set `GSD_DISPATCH_MAX_CONCURRENCY=20` if you want the engine to use the documented host ceiling.
 - **Command bodies keep `$ARGUMENTS`, unlike gsd-core's converter** — the upstream CodeBuddy converter rewrites `$ARGUMENTS` to the prose placeholder `{{GSD_ARGS}}` for every artifact, which is right for model-invoked skills but wrong for the `/gsd-*` command surface: CodeBuddy substitutes `$ARGUMENTS` in a command template and renders an unknown `{{…}}` token as empty. Verified on CodeBuddy CLI v2.189.0 with inference blocked, by reading the persisted session transcript: `$ARGUMENTS` produced `<arguments>alpha beta</arguments>`; `{{GSD_ARGS}}` produced `<arguments></arguments>` (plus a trailing `ARGUMENTS: alpha beta`).
-- **The context monitor is not registered on any event** — CodeBuddy's descriptor declares `context-warnings` unsupported because no statusline writes the metrics file `gsd-context-monitor.js` reads. gsd-core's own installer strips only the `PostToolUse` row and still registers four lifecycle rows; this integration drops all of them.
+- **Context warnings need GSD's statusline** — they fire only when `install` wrote `settings.json → statusLine`. A statusline you configured yourself, `--no-statusline`, Windows (cmd.exe cannot run the POSIX command), or plugin mode leaves the monitor unregistered. `doctor` reports a statusline that was replaced after the install.
+- **The global profile artifact is `~/.codebuddy/AGENTS.md`** — the engine's runtime policy names the instruction file `AGENTS.md`, which CodeBuddy loads at project level (and `CODEBUDDY.md` takes precedence when present). CodeBuddy's documented *user* memory is `~/.codebuddy/CODEBUDDY.md`, so a `/gsd-profile-user` global section may need renaming to be picked up. The workflow's display text still says `CLAUDE.md`; the engine writes `AGENTS.md`.
 - **`gsd-check-update` is skipped by design** — GSD's npm self-update is meaningless inside an EoS install and would add a network call per session start. The two scripts are not shipped or registered.
 - **No refresh corpus** — gsd-core's official install also copies the raw command/agent sources into `gsd-core/commands|agents/` so an in-place refresh can re-convert them after the npm tree is gone. This package re-projects from its pinned dependency instead, so those 137 duplicate files are not shipped.
 - **Plugin mode needs the CLI on `PATH`** — `install --plugin` shells out to `codebuddy` (or `cbc`) for `plugin validate`, `plugin marketplace add` and `plugin install`. A failing plugin command can leave CodeBuddy's settings lock behind for a moment; the CLI retries the lock message and, if the host skips its `enabledPlugins` write, falls back to `codebuddy plugin enable`.
@@ -206,19 +236,34 @@ The table above is the **host's documented capability**. What the engine actuall
 - **Engine JSON still prints flat command names** — the projection rewrites prose, but `gsd_run` output such as `next_action.command` / `handoff_commands` is generated at runtime as `/gsd-<stem>`, which does not resolve in plugin mode. No instruction is injected to hide that, so a model that echoes the JSON verbatim hands the user the flat form; in practice it maps it to the namespaced command (observed printing `/gsd-codebuddy:gsd-onboard`). Traditional mode has no such gap.
 - **Plugin content is not relocatable** — paths are baked to the versioned cache, so moving the plugin directory by hand breaks it. Reinstalling (or a version bump) re-bakes the new path; `install --plugin` warns when the cache is not where the content points.
 - **One host-side duplicate is possible** — the official `gsd-core` plugin (a `.claude-plugin` marketplace install) registers the same `/gsd-*` surface under its own namespace. `doctor` warns when it finds one; uninstall it before relying on this package.
-- **gsd-core is pinned** to `1.24.0` — the version whose converters, hook tables and registry entry this projection was diffed against.
+- **gsd-core is pinned** to `1.24.0` — the version whose converters, hook tables and registry entry this projection was diffed against. `.github/workflows/upgrade-gsd-core.yml` re-runs the parity test against each new release before it commits a bump.
 
 ## How it works
 
 1. Depends on `@opengsd/gsd-core` (installed automatically as a regular npm dependency).
 2. Reads GSD's source commands (`commands/gsd/*.md`), agents (`agents/gsd-*.md`), hook scripts and the `gsd-core/` engine from the package.
 3. Reuses gsd-core's own CodeBuddy converters and path-prefix rewriter — commands through `convertClaudeCommandToCodebuddyCommand`, skills through `convertClaudeCommandToCodebuddySkill` (derived from the command sources, exactly as the official installer does), agents through `convertClaudeAgentToCodebuddyAgent` plus the descriptor's agent pipeline. There is no second conversion implementation in this repo.
-4. Writes projected files to `~/.codebuddy/commands/` (flat `gsd-<name>.md` → `/gsd-<name>`), `agents/`, `skills/`, and `hooks/` (the scripts the engine's hook tables reference, plus the `hooks/lib/` helpers they require — discovered, not listed).
+4. Writes projected files to `~/.codebuddy/commands/` (flat `gsd-<name>.md` → `/gsd-<name>`), `agents/`, `skills/`, and `hooks/` (the scripts the engine's hook tables reference, `gsd-statusline.js`, plus the `hooks/lib/` helpers they require — discovered, not listed).
 5. Restores `$ARGUMENTS` in command bodies only (see § Known limitations for the verification), leaving skills on the upstream `{{GSD_ARGS}}` convention.
 6. Bundles the `gsd-core/` engine plus the package-root `scripts/` files the engine requires at runtime. The projected workflows — and the 18 agent definitions that carry one — open with a `gsd_run` shim that resolves `<configDir>/gsd-core/bin/gsd-tools.cjs` first, so shipping commands, agents and skills without the engine would leave every workflow unable to reach it.
 7. Writes `gsd-core/.gsd-runtime` containing `codebuddy` and `gsd-core/VERSION`. The marker stops the engine's runtime chain (`GSD_RUNTIME` → `config.runtime` → marker → `claude`) from falling through to `claude`; `VERSION` is the engine's primary version source.
-8. Merges descriptor-gated hook events into `settings.json` (preserves existing user hooks, deduplicates, strips stale GSD entries under this root first).
-9. Tracks installed files in `.gsd-codebuddy-manifest.json` for clean uninstall. Engine runtime state under `~/.codebuddy/.gsd/` (e.g. the dispatch-isolation sentinel) is written by the engine during use and is deliberately left alone.
+8. Sets `resolve_model_ids: "omit"` and `runtime: "codebuddy"` in GSD's machine-wide `~/.gsd/defaults.json`, with the same rules and provenance sidecar as gsd-core's own installer, so subagents never resolve to Claude's model aliases.
+9. Merges descriptor-gated hook events into `settings.json` (preserves existing user hooks, deduplicates, strips stale GSD entries under this root first). When the statusline slot is free, it points `statusLine` at `hooks/gsd-statusline.js` and registers `gsd-context-monitor.js`.
+10. Tracks installed files in `.gsd-codebuddy-manifest.json` for clean uninstall, including whether the install created `settings.json` and whether it wrote the statusline. Engine runtime state under `~/.codebuddy/.gsd/` (e.g. the dispatch-isolation sentinel) is written by the engine during use and is deliberately left alone.
+
+## Development
+
+```bash
+npm install
+npm run lint        # node --check on every source file
+npm test            # node --test
+```
+
+No build step. Zero runtime dependencies besides `@opengsd/gsd-core`.
+
+`npm test` includes a golden-master parity test: it runs gsd-core's official `--codebuddy` installer into a throwaway HOME and compares the trees file for file, so an upstream pipeline change fails in CI instead of drifting silently. The plugin lifecycle runs against a stub CLI on `PATH`; `GSD_CODEBUDDY_REAL_CLI=1 npm test` adds a round-trip through a real CodeBuddy install. One end-to-end case runs the installed statusline with a CodeBuddy-shaped `context_window` payload and then the installed monitor against the bridge it wrote, so the context-warning chain is exercised, not assumed.
+
+Every test gets a throwaway HOME: nothing touches the real `~/.codebuddy` or `~/.gsd`. CI runs lint, tests and `doctor` on Node 24, and the daily upgrade workflow re-runs them before committing a new gsd-core pin.
 
 ## License
 

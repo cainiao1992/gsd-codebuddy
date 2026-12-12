@@ -186,7 +186,7 @@ test('buildHooksConfig is descriptor-gated and resolvable', () => {
     assert.ok(hook.command.includes(`${root}/hooks/`), `baked root: ${hook.command}`);
     assert.doesNotMatch(hook.command, /\/\/hooks\//);
   }
-  // #4840: the descriptor declares context-warnings unsupported — no monitor on ANY event.
+  // No metrics writer -> the descriptor's unsupported feature keeps the monitor off.
   assert.ok(!hooks.some((h) => h.command.includes('gsd-context-monitor.js')));
   // Product decision: GSD's npm self-update is not shipped.
   assert.ok(!hooks.some((h) => h.command.includes('gsd-check-update')));
@@ -195,9 +195,52 @@ test('buildHooksConfig is descriptor-gated and resolvable', () => {
   assert.equal(promptGuard.timeout, 120);
 });
 
+test('context warnings register the monitor on the events CodeBuddy supports', () => {
+  const root = '/tmp/cb-projection-context';
+  const config = p.buildHooksConfig({ coreRoot: CORE, pathPrefix: `${root}/`, contextWarnings: true });
+  const monitorEvents = Object.entries(config)
+    .filter(([, groups]) => groups.some((g) => g.hooks.some((h) => h.command.includes('gsd-context-monitor.js'))))
+    .map(([event]) => event)
+    .sort();
+  // PostToolUse is the only event whose hookSpecificOutput.additionalContext
+  // CodeBuddy renders; the lifecycle rows keep the monitor's debounce/watermark.
+  assert.deepEqual(monitorEvents, ['PostToolUse', 'PreCompact', 'Stop', 'SubagentStart', 'SubagentStop']);
+  const post = config.PostToolUse.flatMap((g) => g.hooks)
+    .find((h) => h.command.includes('gsd-context-monitor.js'));
+  assert.equal(post.timeout, 10);
+});
+
+test('the statusline hook ships and its command is the engine runner chain', () => {
+  const root = '/tmp/cb-projection-statusline';
+  const { scripts } = p.discoverHookScripts({ coreRoot: CORE });
+  assert.ok(scripts.includes('gsd-statusline.js'), 'the statusLine target must be shipped');
+  const command = p.buildStatusLineCommand({ coreRoot: CORE, root, platform: 'linux' });
+  assert.ok(command.includes(`${root}/hooks/gsd-statusline.js`));
+  assert.equal(p.buildStatusLineCommand({ coreRoot: CORE, root, platform: 'win32' }), null,
+    'CodeBuddy runs a statusLine under cmd.exe; no POSIX runner is written there');
+
+  // Messages inside the shipped hooks name the flat command this host has.
+  const artifacts = new Map(p.buildHookArtifacts({ coreRoot: CORE })
+    .map((a) => [a.relativePath, a.content]));
+  assert.match(artifacts.get('hooks/gsd-statusline.js'), /\/gsd-update/);
+  assert.match(artifacts.get('hooks/gsd-context-monitor.js'), /\/gsd-pause-work/);
+  for (const rel of ['hooks/gsd-statusline.js', 'hooks/gsd-context-monitor.js']) {
+    assert.doesNotMatch(artifacts.get(rel), /\/gsd:/, rel);
+  }
+});
+
+test('the new-project workflow names codebuddy among the AGENTS.md runtimes', () => {
+  const byPath = new Map(p.buildInstallArtifacts({ coreRoot: CORE, root: '/tmp/x', pathPrefix: '/tmp/x/' })
+    .map((a) => [a.relativePath, a.content]));
+  const workflow = byPath.get('gsd-core/workflows/new-project.md');
+  assert.ok(workflow.includes('`AGENTS.md` for codex/opencode/kilo/kimi/codebuddy'));
+  assert.doesNotMatch(workflow, /`AGENTS\.md` for codex\/opencode\/kilo\/kimi(?!\/codebuddy)/);
+});
+
 test('discoverHookScripts ships the closure and reports every skip', () => {
   const { scripts, skipped } = p.discoverHookScripts({ coreRoot: CORE });
   assert.ok(scripts.includes('gsd-prompt-guard.js'));
+  assert.ok(scripts.includes('gsd-statusline.js'));
   assert.ok(scripts.includes('lib/isolation-sentinel.js'));
   assert.ok(scripts.includes('lib/gsd-graphify-rebuild.sh'), 'graphify hook degrades to a no-op without it');
   assert.ok(!scripts.includes('gsd-check-update.js'));
