@@ -89,7 +89,7 @@ The projection therefore:
 2. **injects `_GSD_ENGINE_ROOT="<cache>"`** into the `gsd_run` shim and makes it the first resolution candidate — **without** touching `_GSD_RUNTIME_ROOT`, which workflows use as the project root (`--cwd`, `ONBOARDING_ROOT`). Repointing that variable (an earlier attempt) made onboarding offer to create `.planning/` inside the plugin cache;
 3. keeps `${CODEBUDDY_PLUGIN_ROOT}` only in `hooks/hooks.json`, and ships `bin/gsd_run` as a PATH fallback for hosts that do honour the documented behaviour.
 
-Verified end to end: the host loads the plugin (`65 agent(s), 72 command(s), 72 skill(s), 13 hook(s)`), fires its `SessionStart` hooks, and `/gsd-codebuddy:gsd-onboard` in an empty directory read `next_action.kind = new-project` from the engine — 2 tool calls, all exiting 0, nothing written to the workspace.
+Verified end to end: the host loads the plugin (`65 agent(s), 73 command(s), 73 skill(s), 13 hook(s)`), fires its `SessionStart` hooks, and `/gsd-codebuddy:gsd-onboard` in an empty directory read `next_action.kind = new-project` from the engine — 2 tool calls, all exiting 0, nothing written to the workspace.
 
 ## Commands
 
@@ -238,7 +238,7 @@ The table above is the **host's documented capability**. What the engine actuall
 - **Engine JSON still prints flat command names** — the projection rewrites prose, but `gsd_run` output such as `next_action.command` / `handoff_commands` is generated at runtime as `/gsd-<stem>`, which does not resolve in plugin mode. No instruction is injected to hide that, so a model that echoes the JSON verbatim hands the user the flat form; in practice it maps it to the namespaced command (observed printing `/gsd-codebuddy:gsd-onboard`). Traditional mode has no such gap.
 - **Plugin content is not relocatable** — paths are baked to the versioned cache, so moving the plugin directory by hand breaks it. Reinstalling (or a version bump) re-bakes the new path; `install --plugin` warns when the cache is not where the content points.
 - **One host-side duplicate is possible** — the official `gsd-core` plugin (a `.claude-plugin` marketplace install) registers the same `/gsd-*` surface under its own namespace. `doctor` warns when it finds one; uninstall it before relying on this package.
-- **gsd-core is pinned** to `1.24.0` — the version whose converters, hook tables and registry entry this projection was diffed against. `.github/workflows/upgrade-gsd-core.yml` re-runs the parity test against each new release before it commits a bump.
+- **gsd-core is pinned** to `1.25.0` — the version whose converters, hook tables and registry entry this projection was diffed against. `.github/workflows/upgrade-gsd-core.yml` re-runs the parity test against each new release before it commits a bump.
 
 ## How it works
 
@@ -311,7 +311,7 @@ npx -y github:cainiao1992/gsd-codebuddy uninstall [--plugin]
 
 ### 安装做了什么
 
-- 投影 72 个命令、72 个 skills、65 个 agents、hooks 脚本和完整 `gsd-core` 引擎；
+- 投影 73 个命令、73 个 skills、65 个 agents、hooks 脚本和完整 `gsd-core` 引擎；
 - 将 GSD 的 hooks 合并进 `settings.json`，保留你已有的 hooks，不重复注册；
 - 设置 `~/.gsd/defaults.json` 的 `resolve_model_ids: "omit"` 和 `runtime: "codebuddy"`，避免 CodeBuddy 子代理解析到 Claude 的 `opus`/`sonnet` 别名，并记录 provenance，卸载时按需回滚；
 - 若 `settings.json` 中没有 `statusLine`，写入 GSD 的 statusline 并注册 `gsd-context-monitor`：CodeBuddy 会把 `context_window` 传给 statusline，上下文不足时向 Agent 注入 `CONTEXT WARNING` / `CONTEXT CRITICAL`；
@@ -338,7 +338,7 @@ gsd-codebuddy descriptor
 - **插件模式命令带命名空间**：使用 `/gsd-codebuddy:gsd-plan-phase` 等形式；插件模式没有 statusline，因此没有上下文告警。
 - **Windows 不支持 statusline / 上下文告警**：CodeBuddy 在 Windows 用 cmd.exe 执行 statusLine，而 GSD 的命令是 POSIX shell。
 - **插件内容路径是烘焙的**：不要手动移动插件缓存目录，升级或重装会重新烘焙路径。
-- **gsd-core 固定为 1.24.0**：升级由 CI 的 parity 测试（与官方 `--codebuddy` 安装器逐文件对比）把关。
+- **gsd-core 固定为 1.25.0**：升级由 CI 的 parity 测试（与官方 `--codebuddy` 安装器逐文件对比）把关。
 
 ### 开发
 

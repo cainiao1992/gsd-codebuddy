@@ -126,8 +126,8 @@ test('buildInstallArtifacts produces the full CodeBuddy surface', () => {
   const byPath = new Map(artifacts.map((a) => [a.relativePath, a.content]));
   const count = (prefix) => artifacts.filter((a) => a.relativePath.startsWith(prefix)).length;
 
-  assert.equal(count('commands/'), 72);
-  assert.equal(count('skills/'), 72);
+  assert.equal(count('commands/'), 73);
+  assert.equal(count('skills/'), 73);
   assert.equal(count('agents/'), 65, 'both full and .compact agent variants ship');
   assert.ok(count('gsd-core/') > 690, `engine files: ${count('gsd-core/')}`);
   assert.ok(byPath.has('agents/gsd-advisor-researcher.compact.md'));
@@ -190,6 +190,9 @@ test('buildHooksConfig is descriptor-gated and resolvable', () => {
   assert.ok(!hooks.some((h) => h.command.includes('gsd-context-monitor.js')));
   // Product decision: GSD's npm self-update is not shipped.
   assert.ok(!hooks.some((h) => h.command.includes('gsd-check-update')));
+  // Autopause is Claude-only (capability runtimeCompat): both its rows are
+  // omitted even though Stop and SessionStart are supported hook events.
+  assert.ok(!hooks.some((h) => /gsd-(?:pause|resume)-hook\.js/.test(h.command)));
   // Blocking guards carry the engine's blocking timeout.
   const promptGuard = hooks.find((h) => h.command.includes('gsd-prompt-guard.js'));
   assert.equal(promptGuard.timeout, 120);

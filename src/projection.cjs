@@ -53,6 +53,17 @@ const UNSUPPORTED_HOOKS = Object.freeze([
  */
 const STANDALONE_HOOKS = Object.freeze(['gsd-statusline.js']);
 
+/**
+ * Hook rows whose command comes from an installer-supplied `opts` key gated by
+ * the capability registry's `runtimeCompat.supported`. Both autopause rows are
+ * Claude-only: the official installer passes them as undefined elsewhere, so
+ * CodeBuddy omits them even though it supports Stop and SessionStart.
+ */
+const CAPABILITY_HOOK_COMMANDS = Object.freeze({
+  pauseHookCommand: 'autopause',
+  resumeHookCommand: 'autopause',
+});
+
 // ── Engine module loading ───────────────────────────────────────────────────
 
 const engineCache = new Map();
@@ -77,10 +88,18 @@ function loadEngine(coreRoot) {
     catalog: require(path.join(lib, 'mcp-catalog.cjs')),
     roster: require(path.join(lib, 'command-roster.cjs')),
     argsTerminator: require(path.join(lib, 'args-terminator.cjs')),
+    capabilities: registry.capabilities || {},
     descriptor: (entry && entry.runtime) || null,
   });
   engineCache.set(coreRoot, engine);
   return engine;
+}
+
+/** Whether the capability registry lists this runtime as supported. */
+function supportsCapability(engine, capabilityId) {
+  const capability = engine.capabilities && engine.capabilities[capabilityId];
+  const supported = capability && capability.runtimeCompat && capability.runtimeCompat.supported;
+  return Array.isArray(supported) && supported.includes(RUNTIME);
 }
 
 /** Throw a clear error when the installed gsd-core predates CodeBuddy support. */
@@ -750,6 +769,8 @@ function buildHooksConfig({ coreRoot, pathPrefix, contextWarnings = false }) {
     if (!allowed.has(event)) continue;
     if (dropContextMonitor && row.file === 'gsd-context-monitor.js') continue;
     if (!shipped.has(row.file)) continue;
+    const requiredCapability = row.command && CAPABILITY_HOOK_COMMANDS[row.command.opts];
+    if (requiredCapability && !supportsCapability(engine, requiredCapability)) continue;
     // buildHookCommand joins `<root> + '/hooks/' + file` itself, so a trailing
     // slash on the prefix would emit `//hooks/`.
     const command = engine.hooksSurface.buildHookCommand(pathPrefix.replace(/\/$/, ''), row.file, { runtime: RUNTIME });

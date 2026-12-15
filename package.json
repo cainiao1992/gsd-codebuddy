@@ -1,6 +1,6 @@
 {
   "name": "gsd-codebuddy",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Embeds GSD in CodeBuddy CLI (Tencent) through the GSD Host-Integration Interface.",
   "license": "Apache-2.0",
   "author": "Xiangfang Chen <565499699@qq.com>",
@@ -21,11 +21,11 @@
     "prepack": "npm run lint && npm test"
   },
   "dependencies": {
-    "@opengsd/gsd-core": "1.24.0"
+    "@opengsd/gsd-core": "1.25.0"
   },
   "engines": {
     "node": ">=24.0.0",
-    "gsd": "1.24.0"
+    "gsd": "1.25.0"
   },
   "keywords": [
     "gsd",
